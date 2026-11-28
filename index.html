@@ -1,0 +1,229 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>掩体实验场</title>
+</head>
+<body>
+  <main id="game" aria-label="3D 实验场">
+    <canvas id="view" hidden></canvas>
+    <div id="scope" aria-hidden="true" hidden>
+      <div class="scope-periphery"></div>
+      <div class="scope-lens">
+        <div class="scope-cross"><i></i><i></i><i></i></div>
+        <div class="scope-readout"><span id="scope-range"></span></div>
+      </div>
+    </div>
+    <div class="hud"><span id="fps-indicator" hidden></span><strong>掩体实验场</strong><span id="map-label"></span><span id="seed-label" hidden></span><span id="checkpoint" hidden role="status"></span></div>
+    <span id="checkpoint-marker" hidden aria-hidden="true"></span>
+    <ol id="kill-feed" aria-label="击杀记录" hidden></ol>
+    <div id="reticle" aria-hidden="true" hidden><i></i><i></i><i></i><i></i></div>
+    <div id="cover-state" hidden></div>
+    <div id="life-status" hidden></div>
+    <div id="repair-status" hidden></div>
+    <div id="hit" aria-hidden="true" hidden>×</div>
+    <div id="damage" aria-hidden="true" hidden></div>
+    <section class="combat" aria-label="战斗状态">
+      <div class="vitals">
+        <progress id="shield" aria-label="护盾"></progress>
+        <div id="health" aria-label="生命" role="group">
+          <progress max="100" aria-label="生命第一格"></progress>
+          <progress max="100" aria-label="生命第二格"></progress>
+          <progress max="100" aria-label="生命第三格"></progress>
+        </div>
+      </div>
+      <div class="weapon-status"><span id="fire-mode"></span><strong id="weapon-name"></strong><span id="reload"></span></div>
+      <span id="magazine-check" hidden></span>
+    </section>
+    <aside id="stats" aria-label="渲染统计" hidden></aside>
+    <span id="night-vision-hint" hidden></span>
+    <aside id="scoreboard" aria-label="对战状态" hidden>
+      <div class="score-summary"><span id="friendly-score"></span><span id="hostile-score"></span></div>
+      <section><h2>友方</h2><table><thead><tr><th>角色</th><th>班组</th><th>生命</th><th>延迟</th><th>IP 所属地</th></tr></thead><tbody id="score-friendly"></tbody></table></section>
+      <section><h2>敌方</h2><table><thead><tr><th>角色</th><th>班组</th><th>生命</th><th>延迟</th><th>IP 所属地</th></tr></thead><tbody id="score-hostile"></tbody></table></section>
+    </aside>
+    <aside id="squad-menu" aria-label="调试菜单" hidden>
+      <strong>调试菜单</strong>
+      <div data-bot-debug><kbd>1</kbd> 添加一班友军</div><div data-bot-debug><kbd>2</kbd> 添加一班敌军</div>
+      <div data-bot-debug><kbd>3</kbd> 双方各添加五班</div><div data-bot-debug><kbd>4</kbd> 删除全部 BOT</div>
+      <div id="xm30-test-option"><kbd>5</kbd> 召唤 XM30 调试车</div>
+      <div id="xm30-test-status" role="status" hidden></div>
+      <div><kbd>H</kbd> 关闭</div>
+    </aside>
+    <div id="transport" hidden></div>
+    <aside id="desert-map" aria-label="战场地图" hidden>
+      <canvas id="map-view" width="600" height="600"></canvas>
+      <div>M 关闭 · 白色箭头为当前位置</div>
+    </aside>
+
+    <div id="overlay" data-page="start-menu">
+      <section class="panel front-page" id="start-menu" aria-labelledby="menu-title">
+        <header class="front-title">
+          <h1 id="menu-title">掩体实验场</h1>
+          <p id="status" role="status"></p>
+        </header>
+        <nav class="front-actions" aria-label="主菜单">
+          <label class="match-field" for="player-name">用户名 <input id="player-name" type="text" maxlength="24" autocomplete="nickname" required></label>
+          <button id="single-game" type="button" class="primary-action" disabled>开始单人游戏</button>
+          <button id="multiplayer" type="button" disabled>开始多人游戏</button>
+          <button id="open-settings" type="button">设置</button>
+          <button id="open-credits" type="button">制作人员名单</button>
+          <button id="exit-game" type="button">退出游戏</button>
+        </nav>
+      </section>
+      <section class="panel map-page" id="multiplayer-menu" aria-labelledby="multiplayer-title" hidden>
+        <header class="page-head"><h1 id="multiplayer-title">多人游戏</h1><button class="quiet" id="multiplayer-back" type="button">返回</button></header>
+        <form id="match-form" class="front-actions">
+          <div class="match-mode" aria-label="联机方式">
+            <button id="match-p2p" type="button" aria-pressed="true">P2P</button>
+            <button id="match-relay" type="button" aria-pressed="false">站点中转（测试）</button>
+          </div>
+          <label id="match-password-row" class="match-field" for="match-password" hidden>中转密码 <input id="match-password" type="password" maxlength="32" autocomplete="off" inputmode="numeric"></label>
+          <label id="match-turn-row"><input id="match-turn" type="checkbox"> 强制 TURN 中继（诊断）</label>
+          <label class="match-field" for="match-map">房主地图 <select id="match-map"></select></label>
+          <label id="match-seed-row" class="match-field" for="match-seed" hidden>地图种子 <input id="match-seed" type="text" maxlength="64" autocomplete="off" placeholder="留空自动生成"></label>
+          <button id="match-host" type="button">我是主机</button>
+          <label class="match-field" for="match-code">匹配码 <input id="match-code" type="text" maxlength="8" autocomplete="off" autocapitalize="characters" spellcheck="false"></label>
+          <button id="match-join" type="submit">加入房间</button>
+          <p id="match-status" role="status"></p>
+          <button id="match-play" type="button" class="primary-action" hidden>加载地图</button>
+        </form>
+        <pre id="match-log" class="match-log" role="log" aria-label="联机状态报告"></pre>
+      </section>
+      <section class="panel pause-page" id="pause-menu" aria-labelledby="pause-title" hidden>
+        <h1 id="pause-title">已暂停</h1>
+        <p id="pause-status" role="status"></p>
+        <p id="pause-match" hidden></p>
+        <pre id="pause-match-log" class="match-log" aria-label="联机状态报告" hidden></pre>
+        <nav class="front-actions" aria-label="暂停菜单">
+          <button id="enter" type="button" class="primary-action">回到游戏</button>
+          <button id="pause-respawn" type="button">重生</button>
+          <button id="pause-settings" type="button">设置</button>
+          <button id="pause-main" type="button">回到主菜单</button>
+          <button id="pause-fps" type="button" aria-pressed="false">性能监视器 <span></span></button>
+          <button id="pause-exit" type="button">退出游戏</button>
+        </nav>
+      </section>
+      <section class="panel map-page" id="map-menu" aria-labelledby="map-title" hidden>
+        <header class="page-head"><h1 id="map-title">选择地图</h1><button class="quiet" id="map-back" type="button">返回</button></header>
+        <div class="map-grid" id="map-options"></div>
+        <label id="map-seed-row" hidden>地图种子
+          <input id="map-seed" type="text" maxlength="64" placeholder="留空随机生成" autocomplete="off" spellcheck="false">
+        </label>
+        <p id="map-status" role="status" hidden></p>
+        <button id="load-map" class="primary-action" type="button" disabled>加载地图</button>
+      </section>
+      <section class="panel loading-page" id="loading-menu" aria-labelledby="loading-title" hidden>
+        <h1 id="loading-title">正在加载地图</h1>
+        <p id="loading-map"></p>
+        <progress id="loading-progress" max="5" value="0" aria-label="地图加载进度"></progress>
+        <p id="loading-stage" role="status"></p>
+        <pre id="loading-match-log" class="match-log" aria-label="联机状态报告" hidden></pre>
+      </section>
+      <section class="panel loadout-page" id="loadout-menu" aria-labelledby="loadout-title" hidden>
+        <header class="page-head">
+          <h1 id="loadout-title">出战配装</h1>
+          <button id="join-game" class="primary-action" type="button">加入游戏</button>
+          <span id="loadout-map"></span>
+        </header>
+        <div class="loadout-grid">
+          <div class="loadout-options">
+            <label for="loadout-skin">角色皮肤 <select id="loadout-skin"></select></label>
+            <div id="weapon-slots"></div>
+            <p id="loadout-status" role="status" hidden></p>
+          </div>
+          <div id="loadout-preview" aria-label="角色与武器预览">
+            <svg class="loadout-lines" aria-hidden="true">
+              <g id="optic-line" hidden><polyline></polyline><circle r="4"></circle></g>
+              <g id="upper-rail-line" hidden><polyline></polyline><circle r="4"></circle></g>
+              <g id="lower-rail-line" hidden><polyline></polyline><circle r="4"></circle></g>
+            </svg>
+            <div class="loadout-callouts">
+              <label id="optic-callout" for="loadout-optic" hidden>瞄具
+                <select id="loadout-optic"></select>
+              </label>
+              <label id="upper-rail-callout" for="loadout-upper-rail" hidden>前上导轨
+                <select id="loadout-upper-rail"><option value="none">无配件</option><option value="laser">红色激光瞄准器</option><option value="flashlight">手电筒</option><option value="combo">手电筒＋激光瞄准器</option></select>
+              </label>
+              <label id="lower-rail-callout" for="loadout-lower-rail" hidden>前下导轨
+                <select id="loadout-lower-rail"><option value="none">无配件</option><option value="bipod">两脚架</option><option value="grip">垂直握把</option></select>
+              </label>
+            </div>
+          </div>
+        </div>
+      </section>
+      <section class="panel settings-page" id="settings-menu" aria-labelledby="settings-title" hidden>
+        <header class="page-head"><h1 id="settings-title">设置</h1><button id="settings-back" class="quiet" type="button">返回</button></header>
+        <nav class="settings-tabs" aria-label="设置分类">
+          <button data-settings-tab="graphics" type="button" aria-pressed="true">画质</button>
+          <button data-settings-tab="volume" type="button" aria-pressed="false">音量</button>
+          <button data-settings-tab="bindings" type="button" aria-pressed="false">按键绑定</button>
+          <button data-settings-tab="developer" type="button" aria-pressed="false">开发者调试</button>
+        </nav>
+        <form id="settings">
+          <section data-settings-section="graphics"><fieldset>
+            <legend>画面</legend>
+            <label>画质预设<select name="preset"><option value="low">低</option><option value="medium">中</option><option value="high">高</option></select></label>
+            <label><input type="checkbox" name="showFps"> 显示性能监视器</label>
+            <label>渲染比例<select name="scale"><option value="0.50">50%</option><option value="0.67">67%</option><option value="0.75">75%</option><option value="0.85">85%</option><option value="1.00">100%</option></select></label>
+            <label>主渲染器（切换后重新加载）<select name="renderer"><option value="legacy">WebGL 2（原版）</option><option value="modern">WebGPU 优先（实验）</option></select></label>
+            <label>GPU 性能偏好<select name="power"><option value="default">自动</option><option value="high-performance">高性能</option><option value="low-power">低功耗</option></select></label>
+            <label class="check"><input name="lod" type="checkbox"> 启用 LOD</label>
+            <label>角色高细节距离<select name="characterLodDistance"><option value="100">100 米</option><option value="150">150 米</option><option value="200">200 米</option><option value="300">300 米</option></select></label>
+            <label>路灯实时照明距离<select name="lightingDistance"><option value="25">25 米</option><option value="50">50 米</option><option value="100">100 米</option><option value="150">150 米</option><option value="200">200 米</option><option value="250">250 米</option></select></label>
+            <label>抗锯齿<select name="antialias"><option value="off">关闭</option><option value="fxaa">FXAA</option><option value="msaa2">2× MSAA</option><option value="msaa4">4× MSAA</option><option value="temporal">时域 AA / 升频（WebGPU）</option></select><small id="antialias-status" role="status"></small></label>
+            <label class="check"><input name="sharpen" type="checkbox"> 轻度锐化</label>
+            <label>环境光遮蔽（WebGPU）<select name="ambientOcclusion"><option value="off">关闭</option><option value="low">低（SSAO）</option></select></label>
+            <label class="check"><input name="bloom" type="checkbox"> 灯具辉光（WebGPU）</label>
+            <label>实时阴影<select name="shadows"><option value="off">关闭</option><option value="low">近处（1024）</option><option value="high">高（2048）</option></select></label>
+            <label>各向异性过滤<select name="anisotropy"><option value="1">关闭</option><option value="2">2×</option><option value="4">4×</option><option value="8">8×</option><option value="16">16×</option></select></label>
+          </fieldset>
+            <button id="fullscreen" type="button">全屏</button><p id="gpu"></p>
+          </section>
+          <section data-settings-section="volume" hidden><fieldset>
+            <legend>声音</legend>
+            <label>总音量 <output id="volume-value"></output><input name="volume" type="range" min="0" max="1" step="0.01"></label>
+          </fieldset></section>
+          <section data-settings-section="bindings" hidden id="bindings-menu"><fieldset>
+            <legend>鼠标</legend>
+            <label>水平灵敏度 <output id="horizontal-value"></output><input name="horizontal" type="range" min="0.1" max="3" step="0.05"></label>
+            <label>垂直灵敏度 <output id="vertical-value"></output><input name="vertical" type="range" min="0.1" max="3" step="0.05"></label>
+            <label>瞄准倍率 <output id="aim-value"></output><input name="aim" type="range" min="0.1" max="1.5" step="0.05"></label>
+            <label>1× 瞄具灵敏度 <output id="scopeAim1-value"></output><input name="scopeAim1" type="range" min="0.05" max="1.5" step="0.01"></label>
+            <label>2× 瞄具灵敏度 <output id="scopeAim2-value"></output><input name="scopeAim2" type="range" min="0.05" max="1.5" step="0.01"></label>
+            <label>4× 瞄具灵敏度 <output id="scopeAim4-value"></output><input name="scopeAim4" type="range" min="0.05" max="1.5" step="0.01"></label>
+            <label>8× 瞄具灵敏度 <output id="scopeAim-value"></output><input name="scopeAim" type="range" min="0.05" max="1.5" step="0.01"></label>
+            <label class="check"><input name="invert" type="checkbox"> 反转垂直视角</label>
+            <label class="check"><input name="tacticalEdgeScroll" type="checkbox"> RTT 屏幕边缘滚动</label>
+          </fieldset>
+            <div class="binding-list" id="binding-options"></div>
+            <p id="binding-status" role="status">点击键位后按下新按键。</p>
+            <button id="bindings-reset" type="button">恢复默认</button>
+          </section>
+          <section data-settings-section="developer" hidden>
+            <p id="developer-debug-status" role="status">进入游戏后可使用渲染诊断。</p>
+            <fieldset id="developer-debug-controls" disabled>
+              <legend>渲染诊断</legend>
+              <div class="front-actions">
+                <button id="debug-render-record" type="button">开始录制渲染日志</button>
+                <button id="debug-render-export" type="button" disabled>停止并导出渲染日志</button>
+                <button id="debug-render-mode" type="button">BOT 绘制对比：正常</button>
+              </div>
+            </fieldset>
+            <p>开始录制后返回游戏即可采集，暂停时不采集帧。</p>
+          </section>
+        </form>
+      </section>
+      <section class="panel credits-page" id="credits-menu" aria-labelledby="credits-title" hidden>
+        <header class="page-head"><h1 id="credits-title">制作人员名单</h1><button id="credits-back" class="quiet" type="button">返回</button></header>
+        <dl>
+          <dt>CLRIX</dt><dd>主创、创意总监、测试</dd>
+          <dt>Codex GPT-6.1 SOL（安莉）</dt><dd>主代码工程师、主美及其他技术工作</dd>
+        </dl>
+      </section>
+    </div>
+  </main>
+  <script type="module" src="/src/main.ts"></script>
+</body>
+</html>
