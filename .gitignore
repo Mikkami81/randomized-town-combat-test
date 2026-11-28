@@ -1,6 +1,7 @@
 node_modules/
 .pnpm-store/
 dist/
+single-dist/
 release/
 *.local
 diagnostics/

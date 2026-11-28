@@ -6,6 +6,12 @@
 
 [打开《掩体实验场》试玩版](https://cover-lab-playtest.earnedgeode1.chatgpt.site/)
 
+## 单 HTML 试玩版
+
+[下载单 HTML 游戏](https://github.com/Mikkami81/randomized-town-combat-test/raw/refs/heads/main/downloads/CoverLab-Single.html)
+
+下载后双击文件，使用支持 WebGL 2 的现代浏览器打开。该文件包含游戏资源和后台 Worker，无需安装 Node.js。直接以本地文件打开时，多人匹配依赖站点后端，不能保证可用；多人试玩请使用上方的在线试玩版。不同浏览器对本地文件和图形功能的限制可能不同。
+
 ## Windows 试玩版
 
 [下载 Windows x64 试玩包](https://github.com/Mikkami81/randomized-town-combat-test/raw/refs/heads/main/downloads/CoverLab-Windows-x64.zip)
@@ -17,5 +23,7 @@
 ## 从源码构建
 
 安装 Node.js 和 pnpm 后，在项目根目录执行 `pnpm install`，再执行 `pnpm build`。构建产物位于 `dist`；Windows 启动器构建脚本为 `launcher/Build-Windows.ps1`。
+
+执行 `pnpm build:single` 可在 `single-dist/index.html` 生成单 HTML 版本；修改游戏后需要重新构建该文件。
 
 站点源码快照位于 `site-backup`，数据库数据和站点运行时环境变量不包含在仓库中。
