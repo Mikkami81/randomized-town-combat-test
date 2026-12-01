@@ -2,7 +2,7 @@ import type { WebGPURenderer } from 'three/webgpu';
 import { createRenderBackend, watchGraphicsLifecycle } from './render-backend';
 import type * as Modern from './modern-rendering';
 import type { FrameBudget } from './frame-budget';
-import { streetCell, type PackedStreet } from './street-geometry';
+import { streetCell, streetCellSize, type PackedStreet } from './street-geometry';
 import { ParkedActorGroup } from './parked-actor-group';
 import {
   AmbientLight, Box3, BoxGeometry, BufferAttribute, BufferGeometry, CanvasTexture, CircleGeometry, Color, CylinderGeometry, DirectionalLight, DynamicDrawUsage, ExtrudeGeometry, FogExp2, Group, InstancedMesh, MathUtils, Matrix4, Mesh,
@@ -44,7 +44,6 @@ import { SkyClouds } from './urban-nature';
 import { daylightAt } from './environment';
 import { NightVisionPass } from './night-vision';
 import type { UrbanLayout } from './cqb';
-import { defenseCenter } from './defense-map';
 import { coverLevel } from './cover';
 import { chassisPose, type Fleet, type Transport } from './transport';
 import type { Player } from './player';
@@ -224,6 +223,13 @@ function weaponMesh(id: WeaponId) {
     shell.add(roll);
     panel(.20, -.165, -.30, .048, .063, .11, label);
     panel(.21, -.193, -.375, .11, .019, .06, linen);
+    return { shell, magazine: new Group(), heldMagazine: new Group() };
+  }
+  if (id === 'designator') {
+    panel(.20, -.18, -.31, .122, .102, .23, gunMetal);
+    panel(.20, -.17, -.431, .084, .07, .022, darkMetal);
+    panel(.20, -.17, -.446, .038, .029, .012, new MeshStandardMaterial({ color: 0x7b3730, roughness: .3 }));
+    panel(.20, -.24, -.27, .056, .11, .065, darkMetal);
     return { shell, magazine: new Group(), heldMagazine: new Group() };
   }
   if (id === 'grapple') {
@@ -684,7 +690,7 @@ export function operative(shared?: CanvasTexture, ids: readonly WeaponId[] = wea
     update(player: Pick<Player, 'aimPose' | 'aimsOverCover' | 'backPose' | 'bodyYaw' | 'canAim' | 'coverMovePose' |
       'coverRestHeight' | 'coverRestYaw' | 'divePose' | 'firstPerson' | 'gait' | 'jogBlend' | 'pitch' | 'pose' | 'pronePose' |
       'seatedPose' | 'slidePose' | 'sprintBlend' | 'stride' | 'turnDirection' | 'turnPhase' | 'turnWeight' |
-      'vaultPose' | 'yaw'> & { undead?: number; windowVaultPose?: number; roofLean?: number; atEyeView?: boolean;
+      'vaultPose' | 'yaw'> & { windowVaultPose?: number; roofLean?: number; atEyeView?: boolean;
       arena: { map?: MapId; position: { x: number; y: number; z: number } }; cover: Pick<Player['cover'], 'attached' | 'backYaw' | 'height' | 'leanRoom'> },
       combat: Pick<RangeCombat, 'rifle' | 'shotUntil' | 'time'> & { armed?: boolean; grenadeArmed?: boolean }, dt = 0, cameraPosition?: Vector3,
       updateView?: (eye: Vector3) => PerspectiveCamera, optic?: Optic, showWeapon?: { yaw: number; pitch: number }, kit?: Attachments,
@@ -1040,11 +1046,6 @@ export function operative(shared?: CanvasTexture, ids: readonly WeaponId[] = wea
         else if (left && kit?.lower === 'grip') grip.set(.18, -.31, (id === 'm250' ? -.53 : -.464) + kick);
         grip.applyEuler(upper.rotation).add(upper.position);
         hand.copy(grip);
-        if (player.undead) {
-          const reach = .18 * Math.cos(phase + (left ? 0 : 2.7));
-          elbow.set(side * .29, -.10 + reach * .44, -.25 - reach);
-          hand.set(side * .26, -.16 + reach * .9, -.51 - reach * 1.2);
-        }
         if (left && crawl > 0 && !launcher) {
           hand.lerp(armPose.set(-0.26, 0.68 + crawlReach * 0.25, -0.19 + Math.max(0, crawlReach) * 0.10), crawl);
         }
@@ -1112,6 +1113,7 @@ export function operative(shared?: CanvasTexture, ids: readonly WeaponId[] = wea
 
 const bulletMaterial = new MeshBasicMaterial({ name: 'bullet-head', color: 0xfff5cb });
 const trailMaterial = new MeshBasicMaterial({ name: 'bullet-trail', color: 0xffa32a, transparent: true, opacity: 0.65, depthWrite: false });
+const blastOpacitySteps = 12;
 const axis = new Vector3(0, 0, 1);
 const healthBarPlane = new PlaneGeometry(1, 1);
 const healthBarBackground = new MeshBasicMaterial({ color: 0x19232a, fog: false, toneMapped: false });
@@ -1485,8 +1487,8 @@ export class Rendering {
   private tacticalPaths = false;
   private tacticalSelection: ReadonlySet<string> = new Set();
   setTacticalSelection(selection: ReadonlySet<string>) { this.tacticalSelection = selection; }
-  private tacticalVisible: ReadonlySet<number> = new Set();
-  setTacticalVisibility(visible: ReadonlySet<number>) { this.tacticalVisible = visible; }
+  private tacticalVisibleSquads: ReadonlySet<number> = new Set();
+  setTacticalVisibility(visibleSquads: ReadonlySet<number>) { this.tacticalVisibleSquads = visibleSquads; }
   get botDebugEnabled() { return this.botDebugVisible; }
   setTacticalPaths(enabled: boolean) {
     this.tacticalPaths = enabled;
@@ -1520,9 +1522,9 @@ export class Rendering {
   private drawDebugLeaders(combat: RangeCombat, time: number) {
     let count = 0;
     for (const actor of combat.targets) {
-      if (!actor.cqb.isLeader || actor.health.hp <= 0 || actor.cqb.retreatExited || actor.zombie) continue;
+      if (!actor.cqb.isLeader || actor.health.hp <= 0 || actor.cqb.retreatExited) continue;
       const friendly = actor.cqb.team === 'friendly';
-      if (this.tacticalPaths && !friendly && !this.tacticalVisible.has(actor.botId)) continue;
+      if (this.tacticalPaths && !friendly && !this.tacticalVisibleSquads.has(actor.cqb.squadId)) continue;
       let material = this.debugLeaderMaterials.get(friendly);
       if (!material) {
         const label = document.createElement('canvas');
@@ -1765,6 +1767,7 @@ export class Rendering {
   private readonly corpses = corpseModels();
   private cqbModels = { full: 0, coarse: 0 };
   private desert: DesertVisuals;
+  private flightVelocity?: { speedX: number; speedZ: number; x?: number; y?: number; z?: number };
   private readonly transportModels = new Map<Transport, Group>();
   private scoped = false;
   private readonly chasePivot = new Vector3();
@@ -1775,7 +1778,8 @@ export class Rendering {
   private readonly enemyPose = { x: 0, y: 0, z: 0, yaw: 0, gait: 0, stride: 0 };
   private readonly impact = new Mesh(box, new MeshBasicMaterial({ color: 0xffe2a0 }));
   private readonly tracerModels: { head: Mesh; trail: Mesh; rocket?: Group }[] = [];
-  private readonly blastModels: Mesh[] = [];
+  private readonly blastModels: InstancedMesh[] = [];
+  private readonly blastTransform = new Matrix4();
   private readonly rocketSmoke: RocketSmoke;
 
   async waitForInitialGpuWork() {
@@ -1793,6 +1797,7 @@ export class Rendering {
   private visibleObjects = 0;
   private shadowObjects = 0;
   private readonly drawGroups = new Map<string, number>();
+  private readonly terrainDrawGroups = new Map<string, number>();
 
   private constructor(canvas: HTMLCanvasElement, readonly settings: Settings, private fleet: Fleet, layout: UrbanLayout, renderer: WebGLRenderer | WebGPURenderer, readonly modern?: typeof Modern) {
     this.rocketSmoke = new RocketSmoke(modern);
@@ -2031,11 +2036,18 @@ export class Rendering {
     object.traverse(child => {
       this.drawGroupByObject.set(child, groupId);
       if (child instanceof Mesh || child instanceof Points || child instanceof Sprite) {
+        let terrainLayer: string | undefined;
+        if (groupId === 'desert') for (let node: Object3D | null = child; node; node = node.parent) {
+          if (!node.name.startsWith('terrain:')) continue;
+          terrainLayer = node.name.slice('terrain:'.length);
+          break;
+        }
         let shadowPass = false;
         child.onBeforeRender = () => {
           if (!this.profilingGpu || shadowPass || child instanceof InstancedMesh && child.count === 0) return;
           this.visibleObjects++;
           this.drawGroups.set(groupId, (this.drawGroups.get(groupId) ?? 0) + 1);
+          if (terrainLayer) this.terrainDrawGroups.set(terrainLayer, (this.terrainDrawGroups.get(terrainLayer) ?? 0) + 1);
         };
         child.onBeforeShadow = () => {
           shadowPass = true;
@@ -2230,6 +2242,11 @@ export class Rendering {
 
   resetTemporalHistory() { this.modernPost?.resetHistory(); }
 
+  setFlightVelocity(velocity?: { speedX: number; speedZ: number; x?: number; y?: number; z?: number }) {
+    if (Boolean(velocity) !== Boolean(this.flightVelocity)) this.desert.regional?.resetObserver();
+    this.flightVelocity = velocity;
+  }
+
   applyQuality() {
     this.resize();
   }
@@ -2259,7 +2276,8 @@ export class Rendering {
   }
 
   updateCamera(player: Player, combat: RangeCombat, dt: number, scope = 0, alpha = 1,
-    spectator?: { position: Vector3; yaw: number; pitch: number; fov?: number }, predictedRecoil = 0) {
+    spectator?: { position: Vector3; yaw: number; pitch: number; fov?: number; flight?: boolean;
+      quaternion?: { x: number; y: number; z: number; w: number } }, predictedRecoil = 0) {
     if (this.resizePending || (window.devicePixelRatio || 1) !== this.displayRatio) this.resize();
     const optic = this.settings.optics[combat.rifle.id];
     const magnification = optics[optic].magnification;
@@ -2267,7 +2285,7 @@ export class Rendering {
     this.scoped = scope >= 0.48;
     const vehicle = this.fleet.occupied;
     const gunSight = vehicle?.gunnery && !vehicle.gunnerLocked;
-    const viewKey = spectator ? spectator.fov ? 'tactical' : 'spectator' : vehicle
+    const viewKey = spectator ? spectator.flight ? 'flight:' + spectator.fov : spectator.fov ? 'tactical' : 'spectator' : vehicle
       ? gunSight ? 'sight:' + vehicle.selectedGun + ':' + vehicle.scopePower : 'chase'
       : player.firstPerson ? 'first-person' : 'third-person';
     if (viewKey !== this.temporalView || vehicle !== this.temporalVehicle) {
@@ -2276,15 +2294,23 @@ export class Rendering {
       this.temporalVehicle = vehicle;
     }
     this.model.root.visible = !vehicle && (!spectator || Boolean(spectator.fov));
+    const height = spectator?.fov ? spectator.position.y - player.arena.ground(spectator.position.x, spectator.position.z) : 0;
+    const near = MathUtils.clamp(height * .004, .055, 1.1);
+    if (this.camera.near !== near) {
+      this.camera.near = near;
+      this.camera.updateProjectionMatrix();
+    }
     if (spectator) {
       this.scoped = false;
       this.camera.layers.enable(localHeadLayer);
       this.camera.layers.enable(localScopeWeaponLayer);
       this.camera.position.copy(spectator.position);
-      this.camera.rotation.set(spectator.pitch, spectator.yaw, 0, 'YXZ');
+      const q = spectator.quaternion;
+      if (q) this.camera.quaternion.set(q.x, q.y, q.z, q.w);
+      else this.camera.rotation.set(spectator.pitch, spectator.yaw, 0, 'YXZ');
       this.camera.fov = spectator.fov ?? view.follow.fov;
       this.camera.updateProjectionMatrix();
-      if (spectator.fov && !vehicle) {
+      if (spectator.fov && !spectator.flight && !vehicle) {
         this.model.update(player, combat, dt, undefined, undefined, optic, undefined, this.settings.attachments[combat.rifle.id]);
       }
       return;
@@ -2433,24 +2459,42 @@ export class Rendering {
       const rocket = this.tracerModels[index].rocket;
       if (rocket) rocket.visible = false;
     }
-    for (const [index, blast] of combat.blasts.entries()) {
-      let flash = this.blastModels[index];
-      if (!flash) {
-        flash = new Mesh(this.blastGeometry, new MeshBasicMaterial({
-          color: 0xff992c, transparent: true, depthWrite: false,
-        }));
-        this.blastModels.push(flash);
-        this.addVisual('explosions', flash);
-      }
+    for (const flash of this.blastModels) if (flash) flash.count = 0;
+    for (const blast of combat.blasts) {
       const life = MathUtils.clamp((blast.until - combat.time) / 0.38, 0, 1);
-      flash.visible = true;
-      flash.position.copy(blast.position);
-      flash.scale.setScalar(0.35 + (1 - life) * 4.2);
-      (flash.material as MeshBasicMaterial).opacity = life * 0.66;
+      const index = Math.round(life * blastOpacitySteps) - 1;
+      if (index < 0) continue;
+      let flash = this.blastModels[index] ?? this.createBlastBatch(index);
+      if (flash.count >= flash.instanceMatrix.count) {
+        const previous = flash;
+        flash = this.createBlastBatch(index, previous.instanceMatrix.count * 2, previous.material as MeshBasicMaterial);
+        flash.instanceMatrix.array.set(previous.instanceMatrix.array);
+        flash.count = previous.count;
+        previous.removeFromParent();
+        previous.dispose();
+      }
+      const size = 0.35 + (1 - life) * 4.2;
+      this.blastTransform.makeScale(size, size, size).setPosition(blast.position);
+      flash.setMatrixAt(flash.count++, this.blastTransform);
     }
-    for (let index = combat.blasts.length; index < this.blastModels.length; index += 1) {
-      this.blastModels[index].visible = false;
+    for (const flash of this.blastModels) {
+      if (!flash) continue;
+      flash.visible = flash.count > 0;
+      if (flash.visible) flash.instanceMatrix.needsUpdate = true;
     }
+  }
+
+  private createBlastBatch(index: number, capacity = 64, material = new MeshBasicMaterial({
+    color: 0xff992c, transparent: true, depthWrite: false, opacity: (index + 1) * .66 / blastOpacitySteps,
+  })) {
+    const batch = new InstancedMesh(this.blastGeometry, material, capacity);
+    batch.instanceMatrix.setUsage(DynamicDrawUsage);
+    batch.count = 0;
+    batch.visible = false;
+    batch.frustumCulled = false;
+    this.addVisual('explosions', batch);
+    this.blastModels[index] = batch;
+    return batch;
   }
 
   private readonly grenadeModels: Group[] = [];
@@ -2522,7 +2566,16 @@ export class Rendering {
     this.nightPass.uniforms.time.value = combat.time;
     (this.scene.background as Color).copy(this.nightSky).lerp(this.daySky, daylight);
     this.scene.fog!.color.copy(this.scene.background as Color);
-    this.ambient.intensity = MathUtils.lerp(.022, .72, daylight);
+    const regional = this.desert.regional !== undefined;
+    const highView = regional && this.camera.position.y >= 90;
+    const far = highView ? 96000 : regional ? 16000 : view.far;
+    if (this.camera.far !== far) {
+      this.camera.far = far;
+      this.camera.updateProjectionMatrix();
+    }
+    (this.scene.fog as FogExp2).density = regional
+      ? MathUtils.lerp(.00023, .000028, MathUtils.smoothstep(this.camera.position.y, 18, 550)) : .00039;
+    this.ambient.intensity = MathUtils.lerp(arena.layout.plannedGround?.fixedRegion?.night ? .052 : .022, .72, daylight);
     this.sunDisk.visible = elevation > -.02;
     this.clouds.update(this.camera, this.desert.origin, combat.environmentTime, daylight);
     this.sunOffset.set(Math.cos(arc) * 205, Math.sin(arc) * 205 + 6, -32);
@@ -2584,16 +2637,25 @@ export class Rendering {
         model.getObjectByName('xm30-secondary')!.rotation.x = vehicle.crew[1].pitch;
       }
     }
-    const occupiedTiles = arena.layout.push ? new Set<string>() : undefined;
+    const plannedBattle = Boolean(arena.layout.plannedGround);
+    const occupiedTiles = arena.layout.push || plannedBattle ? new Set<string>() : undefined;
     if (occupiedTiles) {
+      if (plannedBattle) {
+        const objective = combat.pushRound?.point ?? combat.checkpoint?.point;
+        for (const point of objective ? [arena.position, objective] : [arena.position])
+          for (const dx of [-streetCellSize, 0, streetCellSize]) for (const dz of [-streetCellSize, 0, streetCellSize])
+            occupiedTiles.add(streetCell(point.x + dx, point.z + dz));
+      }
       for (const bot of combat.targets) {
-        if (bot.health.hp > 0 && (bot.moving || bot.shotUntil > combat.time)) occupiedTiles.add(streetCell(bot.x, bot.z));
+        if (bot.health.hp > 0 && !bot.cqb.retreatExited && (plannedBattle || bot.moving || bot.shotUntil > combat.time))
+          occupiedTiles.add(streetCell(bot.x, bot.z));
       }
       for (const player of combat.remotePlayers) occupiedTiles.add(streetCell(player.x, player.z));
-      for (const vehicle of this.fleet.vehicles) if (!vehicle.destroyed && (vehicle.occupied || Math.abs(vehicle.speed) > .2))
+      for (const vehicle of this.fleet.vehicles) if (!vehicle.destroyed && (plannedBattle || vehicle.occupied || Math.abs(vehicle.speed) > .2))
         occupiedTiles.add(streetCell(vehicle.x, vehicle.z));
     }
-    this.desert.update(this.camera, daylight, this.settings.lightingDistance, dt, frameBudget, occupiedTiles);
+    this.urbanMaterials.updateNight(daylight);
+    this.desert.update(this.camera, daylight, this.settings.lightingDistance, dt, frameBudget, occupiedTiles, this.flightVelocity);
     for (const scenery of this.pushScenery) scenery.update(this.camera, daylight, this.settings.lightingDistance, dt, frameBudget, occupiedTiles);
     this.shadowUpdated = this.sun.castShadow && this.sun.shadow.needsUpdate;
     const botDrawStart = performance.now();
@@ -2610,6 +2672,7 @@ export class Rendering {
     this.visibleObjects = 0;
     this.shadowObjects = 0;
     this.drawGroups.clear();
+    this.terrainDrawGroups.clear();
     this.newPrograms.length = 0;
     this.renderer.info.reset();
     const submitStart = performance.now();
@@ -2765,6 +2828,7 @@ export class Rendering {
   async prepareEffects() {
     const { scene, post } = this;
     const renderer = this.renderer;
+    this.urbanMaterials.prepareNight(renderer);
     const camera = new PerspectiveCamera(60, 1, .1, 10);
     camera.layers.set(effectWarmupLayer);
     const lamp = this.desert.lampGlowSample();
@@ -2776,6 +2840,14 @@ export class Rendering {
     if (smoke instanceof Sprite) smoke.count = 1;
     const smokeRange = { ...smokeGeometry.drawRange };
     const samples: (Mesh | Points | Sprite)[] = [new Mesh(box, bulletMaterial), new Mesh(box, trailMaterial), smoke];
+    for (let i = 0; i < blastOpacitySteps; i++) {
+      const blast = this.createBlastBatch(i);
+      blast.visible = true;
+      blast.count = 1;
+      blast.setMatrixAt(0, this.blastTransform.identity());
+      blast.instanceMatrix.needsUpdate = true;
+      samples.push(blast);
+    }
     const overlay = new Group();
     const proxySamples: InstancedMesh[] = [];
     for (const mesh of this.crowd.meshes) {
@@ -2842,6 +2914,16 @@ export class Rendering {
     } finally {
       staging.removeFromParent();
       smokeGeometry.setDrawRange(smokeRange.start, smokeRange.count);
+      for (const flash of this.blastModels) {
+        flash.removeFromParent();
+        flash.layers.disable(effectWarmupLayer);
+        flash.layers.enable(0);
+        flash.scale.setScalar(1);
+        flash.position.set(0, 0, 0);
+        flash.count = 0;
+        flash.visible = false;
+        this.addVisual('explosions', flash);
+      }
       lamp?.dispose();
       for (const sample of proxySamples) sample.dispose();
       this.flashlight.visible = flashlightVisible;
@@ -2869,10 +2951,7 @@ export class Rendering {
     const lasers: number[] = [];
     const visible: { target: Enemy; distance: number }[] = [];
     for (const target of combat.targets) {
-      if (this.tacticalPaths && target.cqb.team === 'hostile' && !this.tacticalVisible.has(target.botId)) continue;
-      if (target.health.hp <= 0 || target.zombie === 'normal' || (target.zombie === 'soldier'
-        && Math.min(Math.hypot(target.x - arena.position.x, target.z - arena.position.z),
-          Math.hypot(target.x - defenseCenter.x, target.z - defenseCenter.z)) > 100)) continue;
+      if (target.health.hp <= 0) continue;
       phases.alive++;
       const distance = this.camera.position.distanceTo(this.anchor.set(target.x, target.y + 0.9, target.z));
       if (distance > 2500) { phases.rangeRejected++; continue; }
@@ -2919,7 +2998,7 @@ export class Rendering {
       pose.gait = MathUtils.lerp(previous.gait, next.gait, t);
       pose.stride = MathUtils.lerp(previous.stride, next.stride, t);
       const modelStart = measured ? performance.now() : 0;
-      if (this.diagnosticMode !== 1 && (target.zombie === 'soldier' || full < fullLimit
+      if (this.diagnosticMode !== 1 && (full < fullLimit
         && (!this.settings.lod || distance <= this.settings.characterLodDistance || (this.scoped && full < 32)))) {
         let model = this.enemyModels[full];
         if (!model) {
@@ -2942,14 +3021,14 @@ export class Rendering {
           arena: { position: pose, map: arena.map }, yaw: pose.yaw, bodyYaw: pose.yaw, gait: pose.gait,
           stride: pose.stride, aimPose, canAim: aiming,
           cover: { attached: Boolean(shelter), backYaw: shelter?.backYaw, height, leanRoom: shelter?.leanRoom ?? 1 },
-          undead: target.zombie ? 1 : undefined, firstPerson: false, aimsOverCover: Boolean(aiming && shelter && coverLevel(height) === 'low'),
+          firstPerson: false, aimsOverCover: Boolean(aiming && shelter && coverLevel(height) === 'low'),
           backPose: bot?.backPose ?? 0, coverMovePose: 0,
           coverRestHeight: bot?.coverRestHeight ?? 0, coverRestYaw: bot?.coverRestYaw ?? 0,
           divePose: bot?.divePose ?? 0, jogBlend: bot ? 1 - bot.sprint : 0, pitch: 0, pose: bot?.crouch ?? 0,
           pronePose: 0, seatedPose: bot?.seated ?? 0, slidePose: bot?.slidePose ?? 0, sprintBlend: bot?.sprint ?? 0,
           turnDirection: 0, turnPhase: 0, turnWeight: 0, vaultPose: 0,
-        }, { rifle: target.rifle, shotUntil: target.shotUntil, time: combat.time, armed: !target.zombie && !target.mortarServing }, dt);
-        if (target.zombie === 'soldier' || target.mortarServing) actor.hideWeapon();
+        }, { rifle: target.rifle, shotUntil: target.shotUntil, time: combat.time, armed: !target.mortarServing }, dt);
+        if (target.mortarServing) actor.hideWeapon();
         if (laser) laserOrigin = actor.muzzlePosition(this.barrel);
         health.root.visible = !this.tacticalPaths && friendly && (this.cqb || distance < 120 || (this.scoped && distance < 800));
         if (health.root.visible) {
@@ -3009,11 +3088,14 @@ export class Rendering {
       upscaleGpuPassesMs: Object.fromEntries(this.modernPost?.temporalUpscaler?.gpuTimings ?? []),
       calls: ('drawCalls' in this.renderer.info.render ? this.renderer.info.render.drawCalls : this.renderer.info.render.calls), triangles: this.renderer.info.render.triangles,
       drawGroups: Object.fromEntries(this.drawGroups), mainObjects: this.visibleObjects,
+      terrainDrawGroups: Object.fromEntries(this.terrainDrawGroups),
       shadowObjects: this.shadowObjects, shadowUpdated: this.shadowUpdated,
       camera: { position: this.camera.position.toArray(), quaternion: this.camera.quaternion.toArray(), fov: this.camera.fov },
+      regionalTerrain: this.desert.regional?.diagnostics,
       terrain: this.pushScenery.reduce((counts, scene) => ({
         coarse: counts.coarse + scene.counts.coarse, detail: counts.detail + scene.counts.detail,
         proxy: counts.proxy + scene.counts.proxy, released: counts.released + scene.counts.released,
+        pinned: counts.pinned + scene.counts.pinned,
       }), { ...this.desert.counts }),
       buffer: [canvas.width, canvas.height],
       worldBuffer: this.modernPost ? [this.modernPost.target.width, this.modernPost.target.height] : [canvas.width, canvas.height],

@@ -33,6 +33,75 @@ try {
   squads.automatic(first, 'auto', autonomous, 90);
   assert.equal(first.command.kind, 'hold');
 
+  const { createArena } = await vite.ssrLoadModule('/src/arena.ts');
+  const { RangeCombat } = await vite.ssrLoadModule('/src/combat.ts');
+  const { insideCheckpoint } = await vite.ssrLoadModule('/src/checkpoint.ts');
+  const clearanceArena = await createArena('cqb');
+  const clearanceCombat = new RangeCombat();
+  try {
+    const building = clearanceArena.buildingAt({ x: -112, y: 0, z: -23 });
+    const start = { x: building.x, y: 0, z: building.z + 3 };
+    const upstairs = { x: building.x + 2.5, y: 3, z: building.z + 3.2 };
+    clearanceCombat.addSquads(clearanceArena, 'friendly');
+    const friendly = clearanceCombat.targets.slice(0, 2);
+    clearanceCombat.addSquads(clearanceArena, 'hostile');
+    const [defender, outside] = clearanceCombat.targets.filter(actor => actor.cqb.team === 'hostile');
+    clearanceCombat.targets = [...friendly, defender, outside];
+    friendly.forEach((actor, i) => clearanceCombat.placeDefenseActor(actor, { ...start, x: start.x + i * 2 }, true));
+    clearanceCombat.placeDefenseActor(defender, upstairs, true);
+    clearanceCombat.placeDefenseActor(outside, { ...upstairs, x: upstairs.x + 17 }, true);
+    const tick = () => {
+      clearanceCombat.time += 1 / 60;
+      clearanceCombat.beginBotNavigationFrame(false);
+      clearanceCombat.stepBots(clearanceArena, 1 / 60, 1.44, () => {});
+    };
+    tick();
+    const clearingSquad = clearanceCombat.squadFirst.get(friendly[0]);
+    const defense = clearanceCombat.squadFirst.get(defender);
+    clearanceCombat.squadFirst.order('hostile', defense.id, { kind: 'withdraw', point: upstairs });
+    clearanceCombat.squadFirst.playerCommand(clearingSquad.id, { kind: 'deploy', point: start,
+      contains: actor => insideCheckpoint(building, actor) }, clearanceCombat.time);
+    tick();
+    assert.equal(clearingSquad.phase, 'clear');
+    assert.equal(clearingSquad.clearance.zones.length, 1);
+    assert.equal(clearingSquad.clearance.zones[0].y, 3);
+    assert.notEqual(clearingSquad.clearance.zones[0].x, upstairs.x, 'A search cue must be approximate');
+    let climbed = false;
+    for (let i = 0; i < 980 && !climbed; i++) {
+      clearanceCombat.placeDefenseActor(defender, upstairs, false);
+      tick();
+      climbed = friendly.some(actor => actor.y >= 2.75);
+    }
+    assert.ok(climbed, 'A garrison squad must search the occupied upper floor independently');
+    assert.ok(friendly.every(actor => !actor.cqb.cover), 'Clearance should not reserve cover first');
+    defender.health.damage(1000, clearanceCombat.time);
+    for (let i = 0; i < 180; i++) tick();
+    assert.ok(['deploy', 'hold'].includes(clearingSquad.phase), 'An outside enemy should not delay garrison after clearing');
+    assert.ok(clearingSquad.clearedBuilding);
+    assert.equal(outside.health.hp > 0, true);
+    clearanceCombat.placeDefenseActor(outside, upstairs, false);
+    for (let i = 0; i < 50; i++) tick();
+    assert.equal(clearingSquad.phase, 'clear', 'A later intruder must reopen building clearance');
+
+    const onward = { x: -88, y: 0, z: 2 };
+    clearanceCombat.squadFirst.order('friendly', clearingSquad.id, { kind: 'move', point: onward });
+    friendly.forEach((actor, i) => clearanceCombat.placeDefenseActor(actor, { x: -97, y: 0, z: -6 + i }, false));
+    clearanceCombat.placeDefenseActor(outside, upstairs, false);
+    tick();
+    assert.equal(clearingSquad.phase, 'march', 'An occupied building must not trigger at a distance');
+    clearanceCombat.placeDefenseActor(friendly[0], start, false);
+    for (let i = 0; i < 40 && clearingSquad.phase !== 'clear'; i++) {
+      clearanceCombat.placeDefenseActor(outside, upstairs, false);
+      tick();
+    }
+    assert.equal(clearingSquad.playerOrder, undefined);
+    assert.equal(clearingSquad.phase, 'clear', 'Entering an occupied building must trigger without a HOME order');
+    outside.health.damage(1000, clearanceCombat.time);
+    for (let i = 0; i < 180; i++) tick();
+    assert.equal(clearingSquad.phase, 'march');
+    assert.deepEqual(clearingSquad.command.point, onward, 'The squad must continue its original mission afterwards');
+  } finally { clearanceCombat.disposeNavigation(); clearanceArena.dispose(); }
+
   const { BattlefieldAuthority } = await vite.ssrLoadModule('/src/battlefield-authority.ts');
   const { loadSettings } = await vite.ssrLoadModule('/src/settings.ts');
   const effects = [];
@@ -87,9 +156,19 @@ try {
     assert.ok(world.vehicleDebugRoutes().some(route => Math.abs(route.position.x - vehicle.x) < .1));
     world.command({ kind: 'tacticalMove', request: 3, unit: { kind: 'vehicle', id: vehicle.authorityId },
       point: { ...parking, z: 40 } });
-    assert.deepEqual(effects.find(event => event.kind === 'tacticalMove' && event.request === 3),
-      { kind: 'tacticalMove', request: 3, point: undefined });
+    advance(2700);
+    const alternative = effects.find(event => event.kind === 'tacticalMove' && event.request === 3)?.point;
+    assert.ok(alternative, 'An inaccessible vehicle order needs a fallback destination');
+    assert.ok(Math.hypot(vehicle.x - alternative.x, vehicle.z - alternative.z) < 3,
+      `The crew must reach the fallback at (${alternative.x}, ${alternative.z}); stopped at (${vehicle.x}, ${vehicle.z})`);
+    const obstacle = world.arena.blocks.find(block => block.kind === 'rock' && block.height > 1.5);
+    assert.ok(obstacle);
+    const click = { x: obstacle.x, y: obstacle.y, z: obstacle.z };
+    world.command({ kind: 'tacticalMove', request: 5, unit, point: click });
+    advance(1100);
+    const infantryFallback = effects.find(event => event.kind === 'tacticalMove' && event.request === 5)?.point;
+    assert.ok(infantryFallback && world.arena.canOccupy(infantryFallback.x, infantryFallback.y + .06, infantryFallback.z));
+    assert.ok(Math.hypot(infantryFallback.x - click.x, infantryFallback.z - click.z) > .8);
   } finally { world.dispose(); }
-  console.log('Tactical orders passed: squad movement, leader change, independent timeout, hold, vehicle driving and invalid target.');
+  console.log('Tactical orders passed: building clearance, autonomous entry, mission resumption, squad movement, hold, and vehicle orders.');
 } finally { await vite.close(); }
-

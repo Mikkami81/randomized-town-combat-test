@@ -53,7 +53,7 @@ export class BattlefieldAuthorityMatch {
   }
 
   get guest() { return !this.setup.host; }
-  get externalDriver() { return this.guest || Boolean(this.seat); }
+  get externalDriver() { return this.guest || Boolean(this.seat && this.seat.player !== this.setup.id); }
   get area() { return this.world.arena.map === 'random' ? `${this.world.chunk.x}:${this.world.chunk.z}` : ''; }
 
   peerPose(id: string): PlayerPose | undefined {
@@ -168,7 +168,7 @@ export class BattlefieldAuthorityMatch {
 
   rideVehicle() {
     const { player, combat, fleet, testCrew } = this.world;
-    const ride = fleet.occupied ?? fleet.nearest(player, true);
+    const ride = fleet.occupied ?? fleet.nearest(player, this.guest);
     if (ride && ride === testCrew?.vehicle) {
       if (ride.occupied) {
         ride.toggle(player);

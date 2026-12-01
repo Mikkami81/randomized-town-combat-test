@@ -3,7 +3,6 @@ import type { Arena } from './arena';
 import type { BandageKit } from './bandage-kit';
 import type { Enemy, RangeCombat } from './combat';
 import { controls, repairTool, stanceMotion, type VehicleWeapon, type WeaponId } from './config';
-import type { DefenseRound } from './defense';
 import type { Grapple } from './grapple';
 import { escortVehicle } from './mode-equipment';
 import type { Player } from './player';
@@ -24,13 +23,13 @@ type World = {
   kit: BandageKit;
   guest: boolean;
   skyRate: number;
-  defense?: DefenseRound;
-  defenseGuard?: Xm30Crew;
   pushGuards?: PushGuardFleet;
   pushMortar?: PushMortar;
   pushObserver?: RangeCombat['pushObserver'];
   testCrew?: Xm30Crew;
   externalTestDriver: boolean;
+  distantGroundBattle?: boolean;
+  cityTacticsHz?: (point: { x: number; z: number }) => number;
 };
 type Input = { fireHeld: boolean; firePressed: boolean; tossGrenade: boolean };
 type Effects = {
@@ -62,14 +61,16 @@ export class BattlefieldSimulation {
   readonly orderedCrews = new Map<Transport, Xm30Crew>();
   private readonly direction = new Vector3();
   private readonly soundPosition = new Vector3();
+  private pendingBotTicks = 0;
+  botSteps = 0;
+  groundBotHz = 60;
 
   step(world: World, input: Input, effects: Effects, profile?: { bots: number; projectiles: number }) {
-    const { arena, player, combat, fleet, grapple, kit, defense, defenseGuard, pushGuards, pushMortar, testCrew } = world;
+    const { arena, player, combat, fleet, grapple, kit, pushGuards, pushMortar, testCrew } = world;
     const { fixedStep: dt } = controls;
     const vehicle = fleet.occupied;
-    arena.beginSimulationStep();
-    if (vehicle) vehicle.step(player, dt);
-    else if (effects.alive()) {
+    if (vehicle?.manuallyDriven) vehicle.step(player, dt);
+    else if (!vehicle && effects.alive()) {
       const previousGait = player.gait;
       const climbing = grapple.step(arena, player, dt);
       if (!climbing) player.step(dt);
@@ -78,20 +79,20 @@ export class BattlefieldSimulation {
       }
     }
     for (const other of fleet.vehicles) {
-      if (other === vehicle || other === this.escort?.vehicle || other === defenseGuard?.vehicle
+      if (other === vehicle || other === this.escort?.vehicle
         || pushGuards?.manages(other) || this.orderedCrews.has(other)) continue;
-      if (other === testCrew?.vehicle && world.externalTestDriver) continue;
+      if (other === testCrew?.vehicle) continue;
       other.step(player, dt);
     }
 
     combat.time += dt;
     for (const [transport, crew] of this.orderedCrews) {
-      if (transport.destroyed || !fleet.vehicles.includes(transport) || !crew.moveOrder) {
+      if (transport.destroyed || !fleet.vehicles.includes(transport) || !crew.moveOrder && !crew.guardPoint && !crew.infantryEscort) {
         this.orderedCrews.delete(transport);
         continue;
       }
       crew.stepDriver(combat, dt);
-      if (transport !== testCrew?.vehicle || !transport.occupied) crew.stepGuns(combat, dt, false, effects.vehicleShot);
+      if (transport !== testCrew?.vehicle) crew.stepGuns(combat, dt, input.fireHeld, effects.vehicleShot);
     }
     kit.step(combat.time, effects.alive() && !vehicle && !grapple.climbing && combat.armed && combat.rifle.id === 'bandage'
       && (!kit.use || effects.bandageReach(kit.use.target)), effects.applyBandage);
@@ -105,28 +106,30 @@ export class BattlefieldSimulation {
       if (arena.map === 'random' || arena.map === 'push') this.escort.stepDriver(combat, dt);
       this.escort.stepGuns(combat, dt, input.fireHeld, effects.vehicleShot);
     }
-    if (testCrew?.vehicle.occupied) testCrew.stepGuns(combat, dt, input.fireHeld, effects.vehicleShot);
+    if (testCrew && !testCrew.vehicle.destroyed && !world.guest && !world.externalTestDriver) {
+      if (!this.orderedCrews.has(testCrew.vehicle)) testCrew.stepDriver(combat, dt);
+      testCrew.stepGuns(combat, dt, input.fireHeld, effects.vehicleShot);
+    } else if (testCrew?.vehicle.manuallyDriven) testCrew.stepGuns(combat, dt, input.fireHeld, effects.vehicleShot);
+    if (vehicle?.commandControl) arena.place(vehicle.x, vehicle.ground(vehicle.x, vehicle.z), vehicle.z);
     combat.health.step(combat.time, dt);
     if (arena.map === 'push') combat.pushObserver = world.pushObserver;
     combat.pushEscort = arena.map === 'push' && !this.escort?.vehicle.destroyed ? this.escort?.vehicle : undefined;
-    if (defense) {
-      defense.step(dt, fleet.occupied, effects.botShot, effects.alive(), effects.mortarLaunch, effects.mortarImpact);
-      if (defenseGuard && !defenseGuard.vehicle.destroyed) {
-        if (defenseGuard.moveOrder) defenseGuard.stepDriver(combat, dt);
-        else {
-          defense.driveGuard(defenseGuard.vehicle, dt);
-          const target = defense.guardDriveTarget;
-          defenseGuard.path = target ? [{ ...target, y: defenseGuard.vehicle.ground(target.x, target.z) }] : [];
-        }
-        defenseGuard.stepGuns(combat, dt, false, effects.vehicleShot);
-      }
-    } else if (!world.guest) {
+    if (!world.guest) {
       const start = profile ? performance.now() : 0;
-      combat.stepBots(arena, dt, stanceMotion[player.stance].aimHeight, effects.botShot, effects.botFoot);
+      // BOT locomotion already advances in 50 ms steps. Keep physics/projectiles on the fixed clock.
+      this.groundBotHz = world.distantGroundBattle ? 20 : 60;
+      this.pendingBotTicks++;
+      if (this.pendingBotTicks >= (world.distantGroundBattle ? 3 : 1)) {
+        const botDt = this.pendingBotTicks * dt;
+        this.pendingBotTicks = 0;
+        this.botSteps++;
+        combat.stepBots(arena, botDt, stanceMotion[player.stance].aimHeight, effects.botShot, effects.botFoot,
+          world.cityTacticsHz);
+      }
       pushMortar?.step(arena, combat, effects.mortarLaunch, effects.mortarImpact);
       if (profile) profile.bots += performance.now() - start;
     } else pushMortar?.stepReplica(combat, effects.mortarImpact);
-    pushGuards?.step(arena, fleet, combat, dt, effects.vehicleShot);
+    pushGuards?.step(arena, fleet, combat, dt, effects.vehicleShot, input.fireHeld);
 
     const projectileStart = profile ? performance.now() : 0;
     combat.stepProjectiles(arena, dt, effects.bullet, effects.botHurt);
@@ -168,6 +171,5 @@ export class BattlefieldSimulation {
         : firePlayerShot(arena, combat, player, player.settings.attachments, shot.origin, shot.direction, shot.muzzle);
       effects.playerShot(combat.rifle.id, shot.muzzle, path, combat.rifle.spec.capacity > 5 && combat.rifle.ammo < 5);
     }
-    arena.finishSimulationStep();
   }
 }

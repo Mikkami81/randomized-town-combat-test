@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { Box3, PerspectiveCamera, Vector3 } from 'three';
+import { Box3, PerspectiveCamera, Ray, Vector3 } from 'three';
 import { createServer } from 'vite';
 
 const vite = await createServer({ optimizeDeps: { noDiscovery: true }, server: { middlewareMode: true, ws: false } });
@@ -14,6 +14,29 @@ try {
   const { Player } = await vite.ssrLoadModule('/src/player.ts');
   const { RangeCombat } = await vite.ssrLoadModule('/src/combat.ts');
   const { loadSettings } = await vite.ssrLoadModule('/src/settings.ts');
+  const { Cover } = await vite.ssrLoadModule('/src/cover.ts');
+  const { exposedCoverThreat } = await vite.ssrLoadModule('/src/cover-safety.ts');
+  const wall = { x: 0, y: .625, z: 0, width: .28, height: 1.25, depth: 4, base: 0, kind: 'fence' };
+  const bounds = new Box3(new Vector3(-.14, 0, -2), new Vector3(.14, 1.25, 2));
+  const coverWorld = {
+    position: new Vector3(-.8, 0, 0), nearbyCover: () => [wall], botSegment: () => true,
+    shotDistance(origin, direction, range) {
+      const hit = new Ray(new Vector3().copy(origin), direction).intersectBox(bounds, new Vector3());
+      return hit && hit.distanceTo(origin) < range ? hit.distanceTo(origin) : null;
+    },
+  };
+  const front = new Vector3(5, 1.2, 0);
+  const flank = new Vector3(-.8, 1.3, 5);
+  const rooftop = new Vector3(2, 8, 0);
+  assert.equal(exposedCoverThreat(coverWorld, coverWorld.position, .94, [front]), undefined);
+  assert.equal(exposedCoverThreat(coverWorld, coverWorld.position, .94, [front, flank]), flank);
+  assert.equal(exposedCoverThreat(coverWorld, coverWorld.position, .94, [front, rooftop]), rooftop);
+  const shelter = new Cover(coverWorld);
+  shelter.attachTactical(1.5, wall, [front, rooftop]);
+  assert.equal(shelter.attaching, false);
+  shelter.attachTactical(1.5, wall, [front]);
+  assert.equal(shelter.attaching, true);
+  assert.ok(shelter.exposedTo([front, flank]), 'A new flank should invalidate the current attachment');
 
   const hostile = (id, x, leader) => ({
     botId: id, x, y: 0, z: -20, health: { hp: 100 }, cqb: { team: 'hostile', squadId: 7, isLeader: leader },
@@ -29,15 +52,24 @@ try {
   const acquire = now => contact.update(los, [enemyLeader, enemyMember], [], now, origin);
   acquire(100);
   assert.ok(contact.visibleSquads.has(7));
-  assert.ok(contact.visible.has(12) && !contact.visible.has(11));
   spotted = false;
   acquire(14_900);
-  assert.ok(contact.visible.has(12));
+  assert.ok(contact.visibleSquads.has(7));
   spotted = true;
   acquire(15_030);
   spotted = false;
   acquire(15_200);
-  assert.ok(contact.visible.has(12) && contact.visibleSquads.has(7), 'Seeing the member again renews both timers');
+  assert.ok(contact.visibleSquads.has(7), 'Seeing a member again renews the squad timer');
+
+  const budgeted = new TacticalVisibility();
+  let rays = 0;
+  const lateContact = { shotDistance: () => ++rays >= 30 ? null : 5 };
+  const nearbyAllies = Array.from({ length: 40 }, () => origin);
+  budgeted.update(lateContact, [enemyMember], [], 100, undefined, nearbyAllies);
+  assert.ok(rays <= 24 && !budgeted.visibleSquads.has(7), 'A scan respects the hard ray budget');
+  for (let frame = 1; frame <= 40 && !budgeted.visibleSquads.has(7); frame++)
+    budgeted.update(lateContact, [enemyMember], [], 100 + frame, undefined, nearbyAllies);
+  assert.ok(budgeted.visibleSquads.has(7), 'An unfinished visibility scan resumes on later frames');
 
   const sound = new RangeSound(() => 1);
   const gains = new Map();
@@ -67,7 +99,8 @@ try {
     const canvas = element();
     canvas.requestPointerLock = () => { document.pointerLockElement = canvas; };
     const home = new TacticalView(canvas, {}, () => {});
-    const arena = { layout: { size: { length: 300, width: 300 } }, ground: () => 0, roamingCameraFraction: () => 1 };
+    const arena = { layout: { size: { length: 300, width: 300 } },
+      playBounds: { minX: -150, maxX: 150, minZ: -150, maxZ: 150 }, ground: () => 0, roamingCameraFraction: () => 1 };
     home.enter(new Vector3(), 0);
     home.down({ target: canvas, button: 1, preventDefault() {} }, undefined, arena, []);
     home.pointerLockChanged();
@@ -113,19 +146,25 @@ try {
     assert.ok(!home.badges.has('enemy:squad:7'));
     enemyMember.health.hp = 100;
     acquire(30_200);
-    assert.ok(!contact.visibleSquads.has(7) && !contact.visible.has(12));
+    assert.ok(!contact.visibleSquads.has(7));
     enemyLeader.health.hp = 100;
 
     const model = { root: { position: new Vector3() }, update(player) { this.root.position.copy(player.arena.position); } };
     const renderer = { displayRatio: 1, settings: { optics: { akm: 'iron' }, attachments: {} },
       fleet: {}, model, camera, resetTemporalHistory() {} };
-    const player = { arena: { position: new Vector3(1, 2, 3) } };
+    const player = { arena: { position: new Vector3(1, 2, 3), ground: () => 0 } };
     const combat = { armed: true, rifle: { id: 'akm' } };
     Rendering.prototype.updateCamera.call(renderer, player, combat, 1 / 60, 0, 0, home.pose);
     player.arena.position.set(8, 2, -9);
     Rendering.prototype.updateCamera.call(renderer, player, combat, 1 / 60, 0, 0, home.pose);
     assert.deepEqual(model.root.position.toArray(), [8, 2, -9]);
     assert.deepEqual(camera.position.toArray(), home.pose.position.toArray());
+    home.pose.position.y = 190;
+    Rendering.prototype.updateCamera.call(renderer, player, combat, 1 / 60, 0, 0, home.pose);
+    assert.ok(camera.near >= .7, 'An elevated command camera needs road depth precision');
+    home.pose.position.y = 1;
+    Rendering.prototype.updateCamera.call(renderer, player, combat, 1 / 60, 0, 0, home.pose);
+    assert.equal(camera.near, .055, 'Street-level roaming must preserve near geometry');
   } finally { globalThis.document = originalDocument; globalThis.window = originalWindow; }
 
   const effects = [];
@@ -171,7 +210,7 @@ try {
       const hit = -origin.y / direction.y;
       return hit >= 0 && hit <= range ? hit : null;
     } }, keys: new Set(), stance: 'standing',
-      canFire: true, cover: { attachNearby() {} }, setAiming() {} };
+      canFire: true, cover: { attaching: true, attachTactical() {}, exposedTo: () => false }, setAiming() {} };
     const fire = {};
     controller.step(player, combat, fire);
     combat.time = .5;
@@ -195,15 +234,18 @@ try {
     };
     const building = seededArena.layout.architecture.find(entry => entry.access === 'open' && entry.levels === 3);
     const start = door(building);
-    const roof = { x: -178.45, y: building.y + 9, z: -209 };
+    const primary = building.cells.find(cell => Math.abs(cell.x - building.entrance.x) <= 5.01
+      && Math.abs(cell.z - building.entrance.z) <= 5.01);
+    const lower = seededArena.layout.stairs.find(stair => Math.abs(stair.x - primary.x - 2.55) < .01
+      && Math.abs(stair.from - primary.z + 3.15) < .01 && Math.abs(stair.base - building.y) < .01);
+    assert.ok(lower, 'The chosen building should have an authored stair');
+    const roof = { x: lower.x, y: building.y + 9, z: lower.to + .85 };
     seededArena.reset(start);
     assert.ok(controller.order(actor, roof, stairCombat), 'The reported seed must have a roof route');
     const dt = 1 / 60;
     const tick = () => {
-      seededArena.beginSimulationStep();
       controller.step(actor, stairCombat, {});
       actor.step(dt);
-      seededArena.finishSimulationStep();
       stairCombat.time += dt;
     };
     const march = (goal, seconds) => {
@@ -217,7 +259,6 @@ try {
       assert.fail('Seeded player could not reach ' + JSON.stringify(goal) + ', stopped at ' + JSON.stringify(seededArena.position));
     };
     assert.ok(march(roof, 20), 'Open sections of the route should use a sprint');
-    const lower = seededArena.layout.stairs.find(stair => stair.x === roof.x && stair.base === building.y);
     const upperRamp = { x: lower.x, y: lower.base + 2.55, z: lower.from + (lower.to - lower.from) * .85 };
     seededArena.reset(upperRamp);
     assert.ok(controller.order(actor, roof, stairCombat));
@@ -245,7 +286,7 @@ try {
     botSegment: () => true, surfaceHeight: (_x, _z, top) => top - .4,
     nearbyCover: () => [fixture(-2, 3, 'roof'), fixture(2, 0, 'window')] };
   const watchPlayer = { arena: watchArena, keys: new Set(), stance: 'standing', setAiming() {},
-    cover: { detach() {}, attachTactical() {} } };
+    cover: { detach() {}, attachTactical() {}, exposedTo: () => false } };
   watcher.step(watchPlayer, watchCombat, {});
   const firstPost = watcher.debug(watchPosition).route[0];
   assert.equal(firstPost.y, 3);

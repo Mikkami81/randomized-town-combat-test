@@ -3,17 +3,16 @@ import type { Arena } from './arena';
 import type { BandageKit } from './bandage-kit';
 import type { BattlefieldAuthorityFrame } from './battlefield-authority-frame';
 import type { RangeCombat } from './combat';
-import type { DefenseRound } from './defense';
 import type { Grapple } from './grapple';
 import type { Player } from './player';
 import type { PushMortar } from './push-mortar';
 import type { Fleet } from './transport';
 
 type Replica = { arena: Arena; combat: RangeCombat; player: Player; fleet: Fleet; kit: BandageKit; grapple: Grapple;
-  mortar?: PushMortar; defense?: DefenseRound };
+  mortar?: PushMortar };
 
 export function applyBattlefieldAuthority(frame: BattlefieldAuthorityFrame, view: Replica, keepLocalLook: boolean) {
-  const { arena, combat, player, fleet, kit, grapple, mortar, defense } = view;
+  const { arena, combat, player, fleet, kit, grapple, mortar } = view;
   combat.time = frame.time;
   combat.environmentTime = frame.environment;
   Object.assign(arena.position, frame.position);
@@ -50,7 +49,6 @@ export function applyBattlefieldAuthority(frame: BattlefieldAuthorityFrame, view
     const display = combat.pushRound.secured;
     display.splice(0, display.length, ...secured);
   }
-  if (frame.defense) defense?.readAuthorityVisuals(frame.defense);
   if (frame.mortar) mortar?.readFrame(frame.mortar, combat.time, () => {});
   if (mortar) while (mortar.shells.length && mortar.shells[0].lands <= combat.time) mortar.shells.shift();
 
@@ -82,19 +80,16 @@ export function applyBattlefieldAuthority(frame: BattlefieldAuthorityFrame, view
   for (const { id } of frame.vehicles) old.delete(id);
   for (const vehicle of old.values()) fleet.remove(vehicle);
   const byId = new Map(fleet.vehicles.map(vehicle => [vehicle.authorityId, vehicle]));
-  arena.beginSimulationStep();
-  try {
-    for (const state of frame.vehicles) {
-      const { id, kind, manualOnly, crew, targets: _targets, escort: _escort, test: _test, defense: _defense, ...pose } = state;
-      const target = byId.get(id) ?? fleet.add(kind, pose.x, pose.z, pose.yaw, manualOnly, id);
-      if (target.x !== pose.x || target.z !== pose.z || target.yaw !== pose.yaw) target.collider.place(pose.x, pose.z, pose.yaw);
-      if (keepLocalLook && target.occupied && pose.occupied) {
-        pose.cameraYaw = target.cameraYaw;
-        pose.cameraPitch = target.cameraPitch;
-      }
-      Object.assign(target, pose);
-      for (const [index, gun] of crew.entries()) Object.assign(target.crew[index], gun);
+  for (const state of frame.vehicles) {
+    const { id, kind, manualOnly, crew, targets: _targets, escort: _escort, test: _test, ...pose } = state;
+    const target = byId.get(id) ?? fleet.add(kind, pose.x, pose.z, pose.yaw, manualOnly, id);
+    if (target.x !== pose.x || target.z !== pose.z || target.yaw !== pose.yaw) target.collider.place(pose.x, pose.z, pose.yaw);
+    if (keepLocalLook && target.occupied && pose.occupied) {
+      pose.cameraYaw = target.cameraYaw;
+      pose.cameraPitch = target.cameraPitch;
     }
-  } finally { arena.finishSimulationStep(); }
+    Object.assign(target, pose);
+    for (const [index, gun] of crew.entries()) Object.assign(target.crew[index], gun);
+  }
   combat.setPlayerVehicle(fleet.occupied);
 }

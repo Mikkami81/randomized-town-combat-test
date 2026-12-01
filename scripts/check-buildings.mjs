@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { createServer } from 'vite';
+import { PerspectiveCamera } from 'three';
 
 const vite = await createServer({ optimizeDeps: { noDiscovery: true }, server: { middlewareMode: true, ws: false } });
 try {
@@ -8,11 +9,41 @@ try {
   const { createArena } = await vite.ssrLoadModule('/src/arena.ts');
   const { CqbNavigation } = await vite.ssrLoadModule('/src/cqb-navigation.ts');
   const { buildingDefensePosts } = await vite.ssrLoadModule('/src/building-defense.ts');
-  const { buildingCatalogue } = await vite.ssrLoadModule('/src/building-assets.ts');
+  const { buildingCatalogue, buildingAppearance, pushMidriseCatalogue } = await vite.ssrLoadModule('/src/building-assets.ts');
   const { DoorwayIndex, doorwayEnds } = await vite.ssrLoadModule('/src/building-navigation.ts');
   const { generatePushChunk } = await vite.ssrLoadModule('/src/push-map.ts');
-  assert.equal(buildingCatalogue.length, 48);
+  const { InteriorVisuals } = await vite.ssrLoadModule('/src/interior-visuals.ts');
+  const catalogue = [...buildingCatalogue, ...pushMidriseCatalogue];
+  assert.equal(catalogue.length, 160);
+  assert.equal(new Set(catalogue.map(asset => asset.id)).size, catalogue.length);
+  assert.ok(catalogue.every(asset => asset.footprint.length >= 1));
+  const expanded = new Set(catalogue.filter(asset => asset.form).map(asset => asset.id));
+  for (const asset of catalogue.filter(asset => asset.form)) {
+    assert.equal(new Set([.125, .375, .625, .875].map(roll => JSON.stringify(buildingAppearance(asset, () => roll)))).size, 4);
+  }
   const kinds = new Set();
+  const reported = randomCity('a36f6946c9a47022');
+  const fixture = reported.interiors.find(prop => prop.kind === 'ceilingLamp');
+  const interior = new InteriorVisuals([], undefined, { x: 0, z: 0 });
+  interior.addLightSources([fixture]);
+  const camera = new PerspectiveCamera();
+  camera.position.set(fixture.x, fixture.y - 1, fixture.z);
+  interior.update(camera, 1, 1);
+  assert.ok(interior.lightRoot.children.every(light => light.intensity === 0), 'Daylight activates the night fixture');
+  interior.update(camera, 0, 1);
+  assert.ok(interior.lightRoot.children.some(light => light.intensity > 3), 'Night fixture does not illuminate the room');
+  const pool = [...interior.lightRoot.children];
+  interior.root.visible = false;
+  interior.update(camera, 0, 2);
+  assert.deepEqual(interior.lightRoot.children, pool, 'Geometry visibility changed the active light pool');
+  assert.ok(pool.every(light => light.intensity < .001), 'Hidden interior keeps emitting light');
+  interior.dispose();
+  assert.ok(!reported.streetProps.some(prop => prop.kind.startsWith('yard-') && prop.height > 1.2),
+    'Generated streets must stay free of repeating tall wall segments');
+  for (const kind of ['low-crate-stack', 'tall-crate-stack']) {
+    assert.ok(reported.streetProps.filter(prop => prop.kind === kind).length > 100,
+      `Missing widespread ${kind} placement on the reported city seed`);
+  }
   const digest = value => createHash('sha256').update(JSON.stringify(value)).digest('hex');
   for (const seed of ['architecture-test', 'be0cd39e20eb2c65', '679f828c4a739253', 'test-42']) {
     const layout = randomCity(seed);
@@ -21,6 +52,11 @@ try {
     assert.ok(layout.packing.occupied / layout.packing.available > .8);
     const buildings = new Map(layout.architecture.map(b => [b.id, b]));
     assert.equal(buildings.size, layout.architecture.length);
+    const newBuildings = layout.architecture.filter(b => expanded.has(b.asset));
+    assert.ok([1, 2, 3, 4].every(size => newBuildings.some(building => building.cells.length === size)));
+    const lamps = new Set(layout.interiors.filter(prop => prop.kind === 'ceilingLamp').map(prop => prop.roomId));
+    assert.ok(layout.architecture.every(building => building.rooms.every(room =>
+      !room.accessible || room.level >= building.levels || lamps.has(room.id))), 'Every accessible indoor room has a lamp');
     for (const building of buildings.values()) {
       assert.ok(building.levels >= 1 && building.levels <= 7);
       if (building.levels > 3) assert.equal(building.access, 'lobby');
@@ -122,7 +158,8 @@ try {
     const staged = push.prepareScenery(patch);
     for (const _ of staged.prepare()) { /* Prepare a district after the navigation graph already exists. */ }
     push.appendScenery(patch, staged);
-    const doors = patch.architecture.flatMap(building => building.doorways);
+    const doors = patch.architecture.flatMap(building => building.doorways.filter(door =>
+      door.y === building.y && door.x === building.entrance.x && door.z === building.entrance.z));
     const door = doors.find(door => {
       const [a, b] = doorwayEnds(door);
       return push.botSegment(a, b) && push.canOccupy(a.x, a.y + .06, a.z) && push.canOccupy(b.x, b.y + .06, b.z);

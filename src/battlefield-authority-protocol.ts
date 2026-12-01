@@ -9,7 +9,7 @@ import type { SquadStatus } from './squad-first';
 import type { TacticalPlayerDebug } from './tactical-player';
 import type { VehicleDebugRoute } from './xm30';
 
-export const battlefieldAuthorityVersion = 3;
+export const battlefieldAuthorityVersion = 4;
 type Versioned = { version: typeof battlefieldAuthorityVersion };
 export type AuthorityBotDebug = { chunk: CityChunk; routes: ReturnType<RangeCombat['botDebugRoutes']>; vehicles: VehicleDebugRoute[]; player?: TacticalPlayerDebug };
 

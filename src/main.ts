@@ -6,6 +6,7 @@ import { antialiasModes, characterLodDistances, mapNames, optics, compatibleOpti
 import { loadSettings, saveSettings, type Preset, type Settings } from './settings';
 import { skinAtlas, skins, type SkinId } from './skins';
 import { Match, type MatchMode } from './multiplayer';
+import { citySeedPlaceholder, resolveMapSeed } from './map-seed';
 
 let canvas = document.querySelector<HTMLCanvasElement>('#view')!;
 const status = document.querySelector<HTMLElement>('#status')!;
@@ -22,7 +23,8 @@ function releasePointer() {
 window.addEventListener('pagehide', releasePointer);
 import.meta.hot?.on('vite:beforeFullReload', releasePointer);
 
-const mouseSettings = ['horizontal', 'vertical', 'aim', 'scopeAim1', 'scopeAim2', 'scopeAim4', 'scopeAim'] as const;
+const mouseSettings = ['horizontal', 'vertical', 'aim', 'scopeAim1', 'scopeAim2', 'scopeAim4', 'scopeAim',
+  'flightSensitivity', 'flightInstructor'] as const;
 
 function bindControlMenu(settings: Settings) {
   const menu = document.querySelector<HTMLElement>('#bindings-menu')!;
@@ -318,6 +320,7 @@ const settings = loadSettings();
 let battlefield: Awaited<ReturnType<typeof import('./battlefield').prepareBattlefield>> | undefined;
 let windowDpi: number | undefined;
 let selectedMap: MapId | undefined;
+let activeMap: MapId | undefined;
 let previewSlot = 0;
 let previewFrame = 0;
 let skinRequest = 0;
@@ -367,6 +370,7 @@ function updateMatchMenu() {
   document.querySelector<HTMLElement>('#match-password-row')!.hidden = matchMode !== 'relay';
   document.querySelector<HTMLElement>('#match-turn-row')!.hidden = matchMode !== 'p2p';
   document.querySelector<HTMLElement>('#match-seed-row')!.hidden = matchMap.value === 'cqb';
+  matchSeed.placeholder = matchMap.value === 'push' ? '留空加载固定 64 × 64 公里区域' : '留空生成河畔城区 · plan:种子 复现河畔布局';
   matchMap.disabled = matchSeed.disabled = matchPassword.disabled = matchTurn.disabled = Boolean(match);
   matchCode.readOnly = Boolean(match);
   matchPlay.hidden = !match?.self;
@@ -382,15 +386,12 @@ function reportMatch(message: string) {
   }
 }
 
-for (const [id, name] of Object.entries(mapNames)) if (id !== 'defense') matchMap.add(new Option(name, id));
+for (const [id, name] of Object.entries(mapNames)) if (id === 'cqb' || id === 'random' || id === 'push')
+  matchMap.add(new Option(name, id));
 matchMap.onchange = updateMatchMenu;
 button('match-p2p').onclick = () => { matchMode = 'p2p'; matchPassword.value = ''; updateMatchMenu(); };
 button('match-relay').onclick = () => { matchMode = 'relay'; updateMatchMenu(); matchPassword.focus(); };
 updateMatchMenu();
-
-function randomSeed() {
-  return Array.from(crypto.getRandomValues(new Uint32Array(2)), part => part.toString(16).padStart(8, '0')).join('');
-}
 
 function leaveMatch() {
   match?.close();
@@ -419,7 +420,7 @@ async function openMatch(host: boolean) {
     return;
   }
   const map = matchMap.value as MapId;
-  const world = { map, seed: map === 'cqb' ? '' : matchSeed.value.trim() || randomSeed() };
+  const world = { map, seed: host ? resolveMapSeed(map, matchSeed.value, true) : '' };
   matchLines.length = 0;
   let ready = false;
   const session = new Match(host, matchMode, matchTurn.checked, (message, ended) => {
@@ -476,7 +477,7 @@ window.addEventListener('pagehide', leaveMatch);
 
 for (const [control, page] of [
   ['single-game', 'map-menu'], ['open-settings', 'settings-menu'], ['open-credits', 'credits-menu'],
-  ['map-back', 'start-menu'], ['credits-back', 'start-menu'], ['pause-settings', 'settings-menu'],
+  ['map-back', 'start-menu'], ['test-maps', 'test-map-menu'], ['test-map-back', 'map-menu'], ['credits-back', 'start-menu'], ['pause-settings', 'settings-menu'],
 ]) {
   button(control).onclick = () => showPage(page);
 }
@@ -493,7 +494,15 @@ document.querySelectorAll<HTMLButtonElement>('[data-settings-tab]').forEach(tab 
   };
 });
 
-for (const [id, name] of Object.entries(mapNames) as [MapId, string][]) {
+const singlePlayerDescriptions = {
+  random: '随机城镇，双方从城镇两侧出发。依次占领、固守 A、B、C 三个据点。',
+  push: '沿街逐区推进，占领并固守六个据点。友军接防后继续下一街区。',
+  elimination: '16 班组对 16 班组，友军有 XM30 支援。从城外多路攻入，夺取中央据点。',
+  encounter: '随机地图，5 班组对 5 班组，不可复活。全歼对手获胜，10 分钟到时比存活人数。',
+} as const;
+
+for (const id of ['random', 'push', 'elimination', 'encounter'] as const) {
+  const name = mapNames[id];
   const card = document.createElement('button');
   card.className = 'map-card';
   card.type = 'button';
@@ -501,16 +510,24 @@ for (const [id, name] of Object.entries(mapNames) as [MapId, string][]) {
   card.setAttribute('aria-pressed', 'false');
   const title = document.createElement('strong');
   title.textContent = name;
-  card.append(title);
+  const description = document.createElement('span');
+  description.className = 'map-description';
+  description.textContent = singlePlayerDescriptions[id];
+  card.append(title, description);
   card.onclick = () => {
     selectedMap = id;
     loadMap.disabled = false;
-    seedRow.hidden = id === 'cqb' || id === 'defense';
+    seedRow.hidden = false;
+    seedInput.placeholder = id === 'random' ? citySeedPlaceholder
+      : id === 'push' || id === 'elimination' ? '留空加载固定 64 × 64 公里区域' : '留空随机生成';
     mapStatus.hidden = true;
     mapOptions.querySelectorAll('button').forEach(choice => choice.setAttribute('aria-pressed', String(choice === card)));
   };
   mapOptions.append(card);
 }
+
+button('test-map-cqb').onclick = () => void loadBattlefield('cqb');
+button('test-map-cityplan').onclick = () => void loadBattlefield('cityplan');
 
 for (const skin of skins) loadoutSkin.add(new Option(skin.label, skin.id));
 loadoutSkin.value = settings.skin;
@@ -538,8 +555,12 @@ loadoutSkin.onchange = async () => {
 
 const slotLabels = ['主武器', '副武器', '爆炸物', '爆炸物', '支援装备'];
 const slotRows: HTMLElement[] = [];
+const displayedWeapon = (index: number) => {
+  const id = settings.loadout[index];
+  return activeMap === 'encounter' && id === 'designator' ? null : id;
+};
 function updateRails() {
-  const id = settings.loadout[previewSlot];
+  const id = displayedWeapon(previewSlot);
   if (!id) return;
   settings.attachments[id] = {
     lower: hasLowerRail(id) ? lowerRail.select.value as 'none' | 'bipod' | 'grip' : 'none',
@@ -552,7 +573,7 @@ lowerRail.select.onchange = upperRail.select.onchange = updateRails;
 function showSlot(index: number) {
   previewSlot = index;
   slotRows.forEach((row, slot) => row.classList.toggle('selected', slot === index));
-  const id = settings.loadout[index];
+  const id = displayedWeapon(index);
   const choices = id ? compatibleOptics(id) : [];
   optic.label.hidden = choices.length <= 1;
   if (id && !optic.label.hidden) {
@@ -587,7 +608,7 @@ for (const [index, options] of slotWeapons.entries()) {
   loadoutSlots.append(row);
 }
 opticControl.onchange = () => {
-  const id = settings.loadout[previewSlot];
+  const id = displayedWeapon(previewSlot);
   if (!id || !compatibleOptics(id).includes(opticControl.value as Optic)) return;
   settings.optics[id] = opticControl.value as Optic;
   saveSettings(settings);
@@ -605,6 +626,12 @@ async function startPreview() {
   const { Rifle } = await import('./combat');
   const rifles = new Map<WeaponId, InstanceType<typeof Rifle>>();
   showPage('loadout-menu');
+  slotRows.forEach((row, index) => {
+    const select = row.querySelector('select')!;
+    const option = select.querySelector<HTMLOptionElement>('option[value="designator"]');
+    if (option) option.hidden = option.disabled = activeMap === 'encounter';
+    select.value = displayedWeapon(index) ?? '';
+  });
   preview.prepend(canvas);
   canvas.hidden = false;
   battlefield.rendering.startLoadoutPreview();
@@ -612,7 +639,7 @@ async function startPreview() {
   let previous = performance.now();
   const render = (now: number) => {
     if (!battlefield || overlay.dataset.page !== 'loadout-menu') return;
-    const id = settings.loadout[previewSlot];
+    const id = displayedWeapon(previewSlot);
     const weapon = id ?? 'gsh18';
     let rifle = rifles.get(weapon);
     if (!rifle) { rifle = new Rifle(weapon); rifles.set(weapon, rifle); }
@@ -640,9 +667,15 @@ matchPlay.onclick = () => { if (match?.self) void loadBattlefield(match.world.ma
 
 async function loadBattlefield(map: MapId, session?: Match) {
   if (battlefield || startingMatch) return;
-  startingMatch = Boolean(session);
+  startingMatch = true;
+  activeMap = map;
+  button('pause-respawn').hidden = map === 'encounter';
+  document.getElementById('xm30-test-option')!.hidden = map === 'encounter';
   loadMap.disabled = true;
-  const seed = session?.world.seed ?? (map !== 'cqb' && map !== 'defense' ? seedInput.value.trim() || randomSeed() : '');
+  const fromTestMenu = !session && (map === 'cqb' || map === 'cityplan');
+  const loadError = fromTestMenu ? document.querySelector<HTMLElement>('#test-map-status')! : mapStatus;
+  loadError.hidden = true;
+  const seed = session?.world.seed ?? resolveMapSeed(map, map === 'cityplan' ? '' : seedInput.value);
   session?.report(`开始加载地图 · ${mapNames[map]}`);
   document.querySelector<HTMLElement>('#loading-map')!.textContent = mapNames[map];
   document.querySelector<HTMLElement>('#loadout-map')!.textContent = mapNames[map];
@@ -677,11 +710,11 @@ async function loadBattlefield(map: MapId, session?: Match) {
     if (canvas === failedCanvas) replaceGameCanvas();
     const message = session && !session.running && (error as Error).message === '与主机的连接已断开。'
       ? (error as Error).message : `地图载入失败 · ${error instanceof Error ? error.message : String(error)}`;
-    showPage(session ? 'multiplayer-menu' : 'map-menu');
+    showPage(session ? 'multiplayer-menu' : fromTestMenu ? 'test-map-menu' : 'map-menu');
     if (session) matchStatus.textContent = message;
     else {
-      mapStatus.textContent = message;
-      mapStatus.hidden = false;
+      loadError.textContent = message;
+      loadError.hidden = false;
     }
   } finally {
     startingMatch = false;

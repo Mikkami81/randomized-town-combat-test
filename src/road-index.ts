@@ -1,14 +1,13 @@
 import { onRoad, type Road } from './roads';
 
-const cellSize = 32;
 type RoadLookup = (x: number, z: number, inset?: number, mainOnly?: boolean) => boolean;
 const indexes = new WeakMap<readonly Road[], RoadLookup>();
 const indexRoads = import.meta.env.VITE_CPU_ROAD_INDEX !== 'off';
 
 // Generated road lists are immutable snapshots. A replaced layout list gets a
 // new index, while callers that share an unchanged list also share its index.
-export function roadLookupFor(roads: readonly Road[]): RoadLookup {
-  const existing = indexes.get(roads);
+export function roadLookupFor(roads: readonly Road[], cellSize = 32): RoadLookup {
+  const existing = cellSize === 32 ? indexes.get(roads) : undefined;
   if (existing) return existing;
   const columns = new Map<number, Map<number, Road[]>>();
   for (const road of indexRoads ? roads : []) {
@@ -38,6 +37,6 @@ export function roadLookupFor(roads: readonly Road[]): RoadLookup {
     }
     return false;
   };
-  indexes.set(roads, lookup);
+  if (cellSize === 32) indexes.set(roads, lookup);
   return lookup;
 }

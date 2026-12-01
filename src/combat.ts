@@ -5,17 +5,19 @@ import type { Transport } from './transport';
 import { vehicleSpecs } from './vehicle-spec';
 import { spreadBotShot } from './bot-shot';
 import { daylightAt } from './environment';
-import { defenseMortarRadius } from './defense-mortar';
+import { mortarRadius } from './mortar';
 import { battleWeapons, bandage, controls, grenade, isUtility, recoilDelay, recoilOnset, rocketBlastRadius, rocketDrop, xm913Drop, vitality, stanceRecoil, type Stance,
   type BattleWeapon, type VehicleWeapon,
-  weaponOrder, weapons, type Loadout, type WeaponId } from './config';
+  townApproachLanes, townApproachSpacing, townBattleSize, weaponOrder, weapons, type Loadout, type WeaponId } from './config';
 import { alertCqbBot, checkCqbBotStall, CqbBot, cqbEngagement, hearCqbSound, stepCqbBot, type BotNavigation, type BotRole, type BotWorld, type Team } from './cqb-bot';
+import { rememberCoverContact, type CoverContact } from './cover-safety';
 import { SquadFirst, squadDistance, type SquadState } from './squad-first';
-import { CqbNavigation, CqbRouteQueue, type NavPoint } from './cqb-navigation';
+import { CqbNavigation, CqbRouteQueue, squadLaneClearance, type NavPoint } from './cqb-navigation';
 import { BotPerception } from './bot-perception';
 import { cqbSize, type CitySite } from './cqb';
-import { insideCheckpoint, type CheckpointRound } from './checkpoint';
+import { EncounterRound, insideCheckpoint, type CheckpointRound } from './checkpoint';
 import { CityGarrison } from './city-garrison';
+import { eliminationRules } from './elimination';
 import { PushRound, pushDistrictDistance, pushRules } from './push';
 import type { CityCheckpoint } from './cqb';
 import { botRoles, botWeapons, maxSharedBots, type BotFrame, type MatchShot } from './shared-battle';
@@ -152,19 +154,19 @@ export const targetParts = [
 
 export type Region = (typeof targetParts)[number]['region'];
 
-function makeTarget(botId: number, { x, y, z }: NavPoint, cqb: CqbBot, weapon?: WeaponId, zombie?: 'normal' | 'soldier') {
+function makeTarget(botId: number, { x, y, z }: NavPoint, cqb: CqbBot, weapon?: WeaponId) {
   const id = weapon ?? ({ rifleman: 'akm', gunner: 'm250', marksman: 'mk17', grenadier: 'm4a1' } as const)[cqb.role];
   const rifle = new Rifle(id);
   if (cqb?.role === 'marksman') rifle.automatic = false;
   return {
-    botId, x, y, z, cqb, rifle, primary: rifle, zombie, mortarServing: false,
+    botId, x, y, z, cqb, rifle, primary: rifle, mortarServing: false,
     replicaShelter: undefined as Pick<NonNullable<CqbBot['cover']>, 'height' | 'backYaw' | 'leanRoom'> | undefined,
     launcher: cqb?.role === 'grenadier' ? new Rifle('rpg7') : undefined,
     yaw: 0, gait: 0, moving: false, walkAt: Math.random() * 0.15,
     recovering: false,
     previous: { x, y, z, yaw: 0, gait: 0, stride: 0 }, next: { x, y, z, yaw: 0, gait: 0, stride: 0 },
     poseAt: 0, poseInterval: 0.15,
-    health: new Health(zombie === 'soldier' ? 250 : zombie === 'normal' ? 50 : vitality.targetHp), flashUntil: 0,
+    health: new Health(vitality.targetHp), flashUntil: 0,
     hurtSoundAt: 0, grenadeCount: 2, grenadeCheckAt: 0, grenadeContactAt: -Infinity,
     spottedUntil: 0,
     burstLeft: 0, shotUntil: 0, seesPlayer: false,
@@ -177,8 +179,6 @@ function makeTarget(botId: number, { x, y, z }: NavPoint, cqb: CqbBot, weapon?: 
   };
 }
 export type Enemy = ReturnType<typeof makeTarget>;
-export type DefenseCrowdHit = { distance: number; region: Region; x: number; y: number; z: number;
-  damage: (amount: number) => void };
 const spotDuration = 7;
 export type BotReport = { point: Vector3; ground: number; seenAt: number; until: number };
 const hostileSpawnClearance = 100;
@@ -215,7 +215,9 @@ type GrenadeFlight = {
   landing?: NavPoint;
   attackerName?: string;
 };
-type Kill = { id: number; until: number; killer: string; source: Team; victim: string; team: Team; weapon?: BattleWeapon };
+type Kill = { id: number; until: number; killer: string; source: Team; victim: string; team: Team; weapon?: BattleWeapon; weaponLabel?: string };
+const airCannonAttacker = 'A10攻击机';
+const mortarAttacker = '迫击炮';
 
 export class RangeCombat {
   replica = false;
@@ -275,8 +277,8 @@ export class RangeCombat {
       const position = { x: data[at], y: data[at + 1], z: data[at + 2] };
       const existing = old.get(state.id);
       const bot = existing && existing.cqb.team === state.team && existing.cqb.role === state.role
-        && existing.cqb.squadId === state.squad && existing.zombie === state.zombie
-        ? existing : makeTarget(state.id, position, new CqbBot(state.team, state.squad, state.role), state.weapon, state.zombie);
+        && existing.cqb.squadId === state.squad
+        ? existing : makeTarget(state.id, position, new CqbBot(state.team, state.squad, state.role), state.weapon);
       Object.assign(bot, position);
       bot.yaw = data[at + 3]; bot.gait = data[at + 4]; bot.poseAt = data[at + 5]; bot.poseInterval = data[at + 6];
       for (const [pose, offset] of [[bot.previous, at + 7], [bot.next, at + 13]] as const) {
@@ -535,6 +537,9 @@ export class RangeCombat {
   private reinforcements = 0;
   private reinforcementAt = 0;
   private readonly citySquads = new Map<number, { team: Team; replaceAt?: number; replaced?: boolean }>();
+  private readonly eliminationSquads = new Map<number, { team: Team; slot: number; station?: CitySite;
+    due?: number; candidate: number; replaced?: boolean }>();
+  private eliminationRetryAt = 0;
   readonly score = { friendly: { kills: 0, deaths: 0 }, hostile: { kills: 0, deaths: 0 } };
   get navigationMs() { return this.cqbRoutes.cpuMs; }
 
@@ -578,6 +583,8 @@ export class RangeCombat {
   }
 
   clearBots() {
+    this.eliminationSquads.clear();
+    this.eliminationRetryAt = 0;
     this.squadFirst.clear();
     this.pushDuties.clear(); this.pushSpawnCounts.clear(); this.pushWave = 0; this.pushSecuredEvents.length = 0;
     if (this.pushRound) this.pushEnemyReserve = { stage: this.pushRound.index, phase: this.pushRound.phase, used: true };
@@ -644,17 +651,11 @@ export class RangeCombat {
     return { ...this.cqbRoutes.snapshot(), waitingMoving, waitingFighting, moving, fighting, stalled, arrived };
   }
 
-  planDefenseDetour(arena: Arena, actor: Enemy, aim: NavPoint) {
-    if (!this.cqbRoutes.take(actor.cqb, 'blocked')) return;
-    const navigation = this.cqbNavigation ??= new CqbNavigation(arena, false, this.cqbRoutes);
-    const route = navigation.tacticalPath(actor, actor, aim, undefined, 180);
-    if (route.length || !navigation.detourPending(actor)) return route;
-  }
-
-  prepareNavigation(arena: Arena, preparedPush = false) {
+  prepareNavigation(arena: Arena, preparedPush = false, deferStreets = false) {
     this.preparedPushNavigation = preparedPush;
     this.cqbNavigation ??= new CqbNavigation(arena, preparedPush, this.cqbRoutes);
-    for (const _ of this.cqbNavigation.prepareStreets()) { /* Initial load completes the graph. */ }
+    if (deferStreets) this.scheduleStreetPreparation(arena, this.cqbNavigation);
+    else for (const _ of this.cqbNavigation.prepareStreets()) { /* Initial load completes the graph. */ }
   }
   disposeNavigation() { this.cqbNavigation?.dispose(); this.cqbNavigation = undefined; }
 
@@ -666,6 +667,10 @@ export class RangeCombat {
     this.disposeNavigation();
     const navigation = this.cqbNavigation = new CqbNavigation(arena, false, this.cqbRoutes);
     this.cqbRoutes.clear();
+    this.scheduleStreetPreparation(arena, navigation);
+  }
+
+  private scheduleStreetPreparation(arena: Arena, navigation: CqbNavigation) {
     const jobs = navigation.prepareStreets();
     const prepare = () => {
       if (this.cqbNavigation !== navigation || arena.isDisposed()) return;
@@ -677,13 +682,15 @@ export class RangeCombat {
     setTimeout(prepare, 0);
   }
 
-  private pushSlots(arena: Arena, center: NavPoint, count: number) {
+  private pushSlots(arena: Arena, center: NavPoint, count: number, safe?: (point: NavPoint) => boolean) {
     const slots: NavPoint[] = [];
     for (let ring = 0; ring <= 8; ring++) for (let col = -4; col <= 4; col++) {
       const x = center.x + (ring - 3) * 2.1, z = center.z + col * 2.1, y = arena.botGround(x, z);
       if (!arena.canOccupy(x, y + .06, z) || Math.hypot(x - arena.position.x, z - arena.position.z) < 3
         || this.targets.some(t => t.health.hp > 0 && Math.hypot(t.x - x, t.z - z) < 1.1)) continue;
-      slots.push({ x, y, z }); if (slots.length >= count) return slots;
+      const point = { x, y, z };
+      if (safe && !safe(point)) continue;
+      slots.push(point); if (slots.length >= count) return slots;
     }
     return slots;
   }
@@ -741,6 +748,20 @@ export class RangeCombat {
   }
 
   seedCitySquads(arena: Arena) {
+    if (arena.map === 'encounter') {
+      for (const spawn of arena.layout.squads) {
+        const point = { ...spawn, y: arena.botGround(spawn.x, spawn.z) };
+        const slots = this.pushSlots(arena, point, squadRoles.length);
+        if (slots.length === squadRoles.length) this.registerSquad(arena, spawn.team, slots, Math.sign(spawn.x) * Math.PI / 2);
+      }
+      return;
+    }
+    if (arena.layout.elimination) {
+      for (const team of ['friendly', 'hostile'] as const) {
+        for (let slot = 0; slot < eliminationRules.squads; slot++) this.spawnEliminationSquad(arena, team, slot, slot);
+      }
+      return;
+    }
     if (arena.map === 'push') { this.supplyPush(arena); this.seedPushStage(arena); return; }
     if (this.checkpoint?.phase === 'clear') return;
     if (arena.map === 'random') {
@@ -753,6 +774,56 @@ export class RangeCombat {
   }
 
   private citySquadKey(team: Team, id: number) { return team === 'friendly' ? id : -id; }
+
+  private spawnEliminationSquad(arena: Arena, team: Team, slot: number, candidate: number, covered = false) {
+    const field = arena.layout.elimination!;
+    const enemy = field.hostile[candidate];
+    const center = team === 'friendly' ? field.friendly[slot] : enemy.spawn;
+    const eyes: (NavPoint & { ignore?: number })[] = covered ? [
+      ...[
+        ...(this.health.hp > 0 ? [arena.position] : []), ...this.remotePlayers,
+        ...this.targets.filter(bot => bot.cqb.team === 'friendly' && bot.health.hp > 0 && !bot.cqb.retreatExited),
+      ].map(({ x, y, z }) => ({ x, y: y + 1.6, z })),
+      ...this.vehicleRoster.filter(vehicle => !vehicle.destroyed && (!vehicle.manualOnly || vehicle.occupied)).map(vehicle => ({
+        x: vehicle.x, y: vehicle.ground(vehicle.x, vehicle.z) + vehicle.aimHeight, z: vehicle.z, ignore: vehicle.collider.handle,
+      })),
+    ] : [];
+    const visible = (point: NavPoint) => eyes.some(eye => {
+      const ray = new Vector3(point.x - eye.x, point.y + 1.15 - eye.y, point.z - eye.z);
+      const range = ray.length();
+      return range < 12 || arena.shotDistance(eye, ray.divideScalar(range), range - .05, eye.ignore) === null;
+    });
+    if (covered && visible(center)) return false;
+    const slots = this.pushSlots(arena, center, squadRoles.length,
+      point => arena.botGround(point.x, point.z) > arena.layout.plannedGround!.waterY + .1 && !visible(point));
+    if (slots.length < squadRoles.length) return false;
+    const point = this.checkpoint?.point;
+    const yaw = point ? Math.atan2(center.x - point.x, center.z - point.z) : 0;
+    const id = this.registerSquad(arena, team, slots, yaw);
+    this.eliminationSquads.set(this.citySquadKey(team, id),
+      { team, slot, candidate, station: team === 'hostile' ? enemy.station : undefined });
+    return true;
+  }
+
+  private stepEliminationReinforcements(arena: Arena, remaining: ReadonlyMap<number, number>) {
+    for (const [id, squad] of this.eliminationSquads) {
+      const alive = remaining.get(id) ?? 0;
+      if (squad.replaced && alive === 0) this.eliminationSquads.delete(id);
+      else if (!squad.replaced && alive < 2) squad.due ??= this.time + eliminationRules.reinforcementDelay;
+    }
+    if (this.time < this.eliminationRetryAt) return;
+    for (const [id, squad] of this.eliminationSquads) {
+      if (squad.replaced || squad.due === undefined || squad.due > this.time) continue;
+      this.eliminationRetryAt = this.time + .1;
+      if (this.spawnEliminationSquad(arena, squad.team, squad.slot, squad.candidate, squad.team === 'hostile')) {
+        squad.replaced = true;
+      } else {
+        squad.candidate = (squad.candidate + 1) % eliminationRules.squads;
+        squad.due = this.time + .5;
+      }
+      break;
+    }
+  }
 
   playerRespawn(arena: Arena) {
     const round = this.pushRound;
@@ -788,6 +859,16 @@ export class RangeCombat {
     const round = this.checkpoint;
     const point = round?.point;
     if (!round || round.phase === 'clear') return;
+    if (round instanceof EncounterRound) {
+      let friendly = Number(this.health.hp > 0), hostile = 0;
+      for (const bot of this.targets) {
+        if (bot.health.hp <= 0 || bot.cqb.retreatExited) continue;
+        if (bot.cqb.team === 'friendly') friendly++;
+        else hostile++;
+      }
+      round.stepSurvivors(dt, friendly, hostile);
+      return;
+    }
     const remaining = new Map<number, number>();
     let friendlyInside = Boolean(point && (this.health.hp > 0 && insideCheckpoint(point, arena.position)
       || this.remotePlayers.some(player => insideCheckpoint(point, player))));
@@ -803,6 +884,10 @@ export class RangeCombat {
       }
     }
     const reinforcements = round.step(dt, friendlyInside, hostileInside);
+    if (arena.layout.elimination) {
+      if (round.point) this.stepEliminationReinforcements(arena, remaining);
+      return;
+    }
     if (arena.map === 'cqb') return;
     this.reinforcements += reinforcements;
     if (!round.point) {
@@ -970,7 +1055,7 @@ export class RangeCombat {
       const point = { x, y, z };
       if (insideCheckpoint(objective, point) || !arena.canOccupy(x, y + .06, z)) continue;
       const surrounding = nearbyAssignments.reduce((cost, other) =>
-        cost + Math.max(0, 20 - squadDistance(other.checkpointStaging!.point, point)) * 2, 0);
+        cost + Math.max(0, squadLaneClearance - squadDistance(other.checkpointStaging!.point, point)) * 2, 0);
       const score = surrounding + Math.abs(offset) * 10 + (radius - 30) * .35
         + (arena.nearbyCover(x, z, 7).length ? 0 : 8);
       if (!best || best.score > score) best = { point, score };
@@ -981,7 +1066,7 @@ export class RangeCombat {
   }
 
   stepBots(arena: Arena, dt: number, aimHeight: number, onShot: (origin: Vector3, weapon: WeaponId) => void,
-    onFoot?: (actor: Enemy) => void) {
+    onFoot?: (actor: Enemy) => void, cityTacticsHz?: (point: NavPoint) => number) {
     this.updateVehicleExposure(arena);
     const exposure = this.vehicleExposure?.cost;
     for (const bot of this.targets) {
@@ -1018,7 +1103,7 @@ export class RangeCombat {
     const roughArea = (point: NavPoint) => ({ x: Math.round(point.x / 18) * 18, y: 0, z: Math.round(point.z / 18) * 18 });
     const roughPlayer = roughArea(arena.position);
     const citySites = arena.map === 'random' ? arena.layout?.sites : undefined;
-    const retreatBounds = arena.map === 'random' && this.checkpoint?.phase === 'clear' ? arena.layout?.size : undefined;
+    const retreatBounds = arena.map === 'random' && this.checkpoint?.phase === 'clear' ? arena.layout?.townBattle ? { length: townBattleSize.city + 50, width: townBattleSize.city + 50 } : arena.layout?.size : undefined;
     const hostileApproach = objective ? this.defenseApproach(arena, objective) : arena.spawn;
     navigation.setObjective(objective);
     const occupied = new Set(living.filter(bot => objective && insideCheckpoint(objective, bot)).map(bot => bot.cqb.team));
@@ -1062,14 +1147,23 @@ export class RangeCombat {
           && Math.hypot(from.x - to.x, from.z - to.z) < 18 && arena.botSegment(from, to)) return [to];
         const lane = `${team}:${squadId}`;
         const group = `${lane}:${to.x}:${to.z}`;
-        if (!avoid && this.time >= 30 && !owner.seesPlayer && owner.cqb.combatUntil <= this.time) {
+        const ordered = Boolean(this.squadFirst.get(owner)?.playerOrder);
+        // The generated roads lead from each spawn lane to the central north–south street.
+        if (!ordered && arena.map === 'encounter' && !avoid && Math.abs(from.x) > 65) {
+          const side = Math.sign(from.x);
+          const z = Math.max(townApproachLanes[0], Math.min(townApproachLanes.at(-1)!,
+            Math.round(from.z / townApproachSpacing) * townApproachSpacing));
+          const x = side * Math.max(54, Math.abs(from.x) - 24);
+          const approach = { x, y: arena.botGround(x, z), z };
+          if (arena.botSegment(from, approach)) return [approach];
+        }
+        if (!avoid && (this.time >= 30 || arena.layout.elimination || arena.layout.townBattle) && !owner.seesPlayer && owner.cqb.combatUntil <= this.time) {
           const street = streetMarch(owner, goal);
           if (street?.length && !navigation.squadLaneConflict(lane, from, street, goal)) {
             navigation.cancelObjective(owner);
             return street;
           }
         }
-        const ordered = Boolean(this.squadFirst.get(owner)?.playerOrder);
         const route = navigation.objectivePath(owner, from, goal, avoid, group, to, ordered ? undefined : threat,
           ordered ? 'command' : avoid ? 'blocked' : 'ordinary');
         if (route && !route.length && !avoid && citySites) this.garrison.reject(owner, site, this.time);
@@ -1081,6 +1175,14 @@ export class RangeCombat {
     if (citySites && objective) this.garrison.update(objective, citySites, living, this.time);
     for (const squad of this.squadFirst.squads.values()) {
       const { leader, team } = squad;
+      if (cityTacticsHz) {
+        const interval = 1 / cityTacticsHz(leader);
+        const phase = (squad.id % 6) / 60;
+        const tick = Math.floor((this.time + phase + 1e-6) / interval);
+        const previousTick = Math.floor((this.time - dt + phase + 1e-6) / interval);
+        if (tick === previousTick && !squad.changed
+          && !squad.members.some(bot => bot.cqb.threatUntil > this.time || bot.cqb.suppressedUntil > this.time)) continue;
+      }
       const lane = `${team}:${squad.id}`;
       const duty = this.pushDuties.get(this.citySquadKey(team, squad.id));
       const previousBrief = squad.nextBrief;
@@ -1090,6 +1192,19 @@ export class RangeCombat {
         : team === 'friendly' ? this.followPoint : objective
         : citySites && objective ? squad.members.some(actor => this.garrison.destination(actor) === objective)
           ? objective : this.garrison.destination(leader) : objective;
+      if (arena.layout.elimination && team === 'hostile')
+        station = this.eliminationSquads.get(this.citySquadKey(team, squad.id))?.station ?? objective;
+      if (arena.layout.elimination && team === 'hostile' && !squad.threat) {
+        let nearest: Enemy | undefined;
+        for (const other of this.squadFirst.squads.values()) {
+          if (other.team !== 'friendly') continue;
+          if (!nearest || squadDistance(leader, other.leader) < squadDistance(leader, nearest)) nearest = other.leader;
+        }
+        if (nearest) {
+          const estimate = roughArea(nearest);
+          squad.threat = { ...estimate, y: arena.botGround(estimate.x, estimate.z) + 1 };
+        }
+      }
       if (citySites && objective) {
         if (squad.checkpointMission?.objective !== objective) squad.checkpointMission = { objective, station };
         station = squad.checkpointMission.station;
@@ -1125,7 +1240,8 @@ export class RangeCombat {
       const movingEscort = push && team === 'friendly' && duty?.kind !== 'guard' && !pushDefending;
       const point = goal && (movingEscort ? { ...goal } : goal);
       this.squadFirst.automatic(squad, point && (point.x + ':' + point.y + ':' + point.z + ':' + kind), point ? {
-        kind: movingEscort ? 'regroup' : kind, point, contains: station && !movingEscort ? p => insideCheckpoint(station, p) : undefined,
+        kind: movingEscort ? 'regroup' : arena.layout.elimination && team === 'hostile' ? 'deploy' : kind,
+        point, contains: station && !movingEscort && arena.map !== 'encounter' ? p => insideCheckpoint(station, p) : undefined,
       } : undefined, this.time);
       if (squad.changed) {
         for (const member of squad.members) navigation.cancelActorRoutes(member);
@@ -1152,7 +1268,8 @@ export class RangeCombat {
           if (squadDistance(step, to) < before - .8
             && arena.canOccupy(x, y + .06, z) && arena.botSegment(from, step)) return step;
         }
-      }, arena.botSegment);
+      }, arena.botSegment, arena.buildingAt, team === 'hostile'
+        ? (this.health.hp > 0 ? [arena.position, ...this.remotePlayers] : this.remotePlayers) : []);
       navigation.trackSquadLane(lane, leader, squad.phase === 'march' ? squad.path : []);
     }
     const armoredVehicles = arena.map === 'push' ? this.vehicleRoster.filter(v => !v.destroyed && v.kind === 'xm30') : [];
@@ -1196,7 +1313,7 @@ export class RangeCombat {
         continue;
       }
       const distance = Math.sqrt(humanDistance);
-      const combatPriority = bot.seesPlayer || bot.shotUntil > this.time || bot.flashUntil > this.time
+      const combatPriority = squad.phase === 'clear' || bot.seesPlayer || bot.shotUntil > this.time || bot.flashUntil > this.time
         || bot.cqb.threatUntil > this.time || bot.cqb.suppressedUntil > this.time || bot === priorityTarget
         || Boolean(station && station === objective && Math.hypot(bot.x - station.x, bot.z - station.z) < 45);
       const background = Boolean(push && distance > 85 && !combatPriority);
@@ -1214,8 +1331,8 @@ export class RangeCombat {
           deploymentPath: (goal, cost) => navigation.objectivePath(bot, bot, goal, undefined,
             'deployment:' + bot.botId + ':' + squad.revision + ':' + goal.x + ':' + goal.z, goal, cost),
           cancelDeployment: () => navigation.cancelObjective(bot),
-          rejoinPath: goal => navigation.objectivePath(bot, bot, goal, undefined,
-            `rejoin:${bot.botId}:${squad.revision}:${goal.x}:${goal.y}:${goal.z}`, goal,
+          rejoinPath: (goal, nearest) => navigation.objectivePath(bot, bot, goal, undefined,
+            `rejoin:${nearest ? 'nearest:' : ''}${bot.botId}:${squad.revision}:${goal.x}:${goal.y}:${goal.z}`, goal,
             team === 'hostile' ? exposure : undefined, squad.playerOrder ? 'command' : 'blocked'),
           cancelRejoin: () => navigation.cancelObjective(bot),
           senseInterval: background ? distance > 220 ? .65 : .32 : 0,
@@ -1269,126 +1386,7 @@ export class RangeCombat {
     this.positionBotBoxes(living);
   }
 
-  defenseCrowdTrace?: (origin: Vector3, direction: Vector3, range: number) => DefenseCrowdHit | undefined;
-  defenseBlast?: (damage: (x: number, y: number, z: number) => number, origin: Vector3, radius: number) => void;
-
-  createDefenseActor(point: NavPoint, team: Team, squad: number, weapon?: WeaponId, zombie?: Enemy['zombie'], role: BotRole = 'rifleman') {
-    return makeTarget(this.nextBotId++, point, new CqbBot(team, squad, role), weapon, zombie);
-  }
-
-  placeDefenseActor(actor: Enemy, point: NavPoint, reset: boolean) {
-    if (reset) {
-      actor.health.reset();
-      actor.rifle.reset();
-      actor.grenadeCount = 2;
-      actor.grenadeCheckAt = 0;
-      actor.grenadeContactAt = -Infinity;
-      actor.hurtSoundAt = actor.flashUntil = actor.spottedUntil = actor.shotUntil = 0;
-      actor.gait = 0;
-      actor.moving = false;
-    }
-    Object.assign(actor, point);
-    Object.assign(actor.previous, point, { yaw: actor.yaw, gait: actor.gait, stride: 0 });
-    Object.assign(actor.next, actor.previous);
-    this.positionDefenseBoxes(actor);
-  }
-
-  moveDefenseActor(actor: Enemy, x: number, y: number, z: number, stride: number, yaw: number, dt: number) {
-    Object.assign(actor.previous, actor.next);
-    actor.x = x; actor.y = y; actor.z = z; actor.yaw = yaw;
-    actor.moving = stride > 0;
-    actor.gait += stride * 6.2;
-    Object.assign(actor.next, { x, y, z, yaw, gait: actor.gait, stride: actor.moving ? 1 : 0 });
-    actor.poseAt = this.time;
-    actor.poseInterval = dt;
-    this.positionDefenseBoxes(actor);
-  }
-
-  private positionDefenseBoxes(actor: Enemy) {
-    const { x, y, z } = actor;
-    targetParts.forEach((part, i) => {
-      const { bounds } = actor.boxes[i];
-      const centerY = y + part.y - actor.cqb.crouch * (part.region === 'head' ? .365 : .48);
-      bounds.min.set(x - part.width / 2, centerY - part.height / 2, z - part.depth / 2);
-      bounds.max.set(x + part.width / 2, centerY + part.height / 2, z + part.depth / 2);
-    });
-  }
-
-  defenseMelee(attacker: Enemy, victim?: Enemy) {
-    if (victim) this.damageTarget(victim, 25, 'hostile', undefined, attacker);
-    else this.damagePlayer(25, 'hostile', attacker);
-  }
-
-  prepareDefenseSquads(members: readonly Enemy[], targets: readonly Enemy[], world: BotWorld,
-    path: BotNavigation['path'], stationOf: (actor: Enemy) => NavPoint, watch: NavPoint) {
-    this.squadFirst.sync(members, targets);
-    for (const squad of this.squadFirst.squads.values()) {
-      const point = stationOf(squad.leader);
-      this.squadFirst.automatic(squad, `${point.x}:${point.z}`, {
-        kind: 'deploy', point, facing: watch,
-        contains: position => Math.abs(position.y - point.y) < .55 && squadDistance(position, point) <= 14,
-      }, this.time);
-      squad.changed = false;
-      this.squadFirst.brief(squad, this.time, this.focusedEnemy);
-      this.squadFirst.advance(squad, this.time, (leader, goal, avoid) => {
-        if (squadDistance(leader, goal) < 18 && world.botSegment(leader, goal)) return [goal];
-        if (!this.cqbRoutes.take(leader.cqb, squad.playerOrder ? 'command' : 'ordinary')) return undefined;
-        return this.cqbRoutes.tacticalWork(leader.cqb, () => path(leader, goal, avoid));
-      }, p => world.nearbyCover(p.x, p.z, 38), undefined, undefined, world.botSegment);
-    }
-  }
-
-  stepDefenseGuard(actor: Enemy, targets: readonly Enemy[], arena: Arena, world: BotWorld, nav: BotNavigation,
-    dt: number, onShot: (point: Vector3, weapon: WeaponId) => void) {
-    const reload = actor.rifle.reloadAt;
-    const squad = this.squadFirst.get(actor);
-    this.stepRecovery(actor, dt);
-    stepCqbBot(actor, targets, world, { ...nav,
-      squadOrder: squad,
-      objective: squad?.command?.point ?? nav.objective,
-      atObjective: squad?.command?.contains ?? nav.atObjective,
-      nearbyActors: (point, radius) => this.squadFirst.nearby(point, radius),
-      observeSquad: squad && ((target, point) => this.squadFirst.reportSight(squad, actor, target, point, this.time)),
-      deploymentPath: goal => this.cqbRoutes.take(actor.cqb)
-        ? this.cqbRoutes.tacticalWork(actor.cqb, () => nav.path(actor, goal))
-        : undefined,
-      rejoinPath: goal => this.cqbRoutes.take(actor.cqb, squad?.playerOrder ? 'command' : 'blocked')
-        ? this.cqbRoutes.tacticalWork(actor.cqb, () => nav.path(actor, goal))
-        : undefined,
-      path: (from, to, avoid) => this.cqbRoutes.tacticalWork(actor.cqb, () => nav.path(from, to, avoid)) ?? [],
-      night: daylightAt(this.environmentTime).night, priorityTarget: this.focusedEnemy,
-      grenadeDanger: point => this.grenadeDanger(point),
-      streetMarch: (owner, goal) => this.cqbNavigation?.streetPath(owner, goal, String(owner.cqb.squadId)),
-    }, this.cqbRoutes, this.time, dt, 1.44, false,
-      (origin, direction, distance) => {
-        const sight = this.trace(arena, origin, direction, distance, actor);
-        return (sight.crowd || (sight.hit ? sight.hit.target.cqb.team === 'hostile' : !sight.blocked))
-          && (this.health.hp <= 0 || this.playerVehicle !== undefined
-            || arena.playerHitDistance(origin, direction, sight.distance) === null);
-      }, (origin, direction) => {
-        this.launch(origin, direction, actor.rifle.id, false, actor);
-        this.notifyBotSound(arena, origin, 'friendly', true);
-        onShot(origin, actor.rifle.id);
-      });
-    if (actor.rifle.reloadAt !== reload) this.notifyBotSound(arena, actor, 'friendly');
-    this.tryBotGrenade(arena, actor);
-    this.positionBotBoxes([actor]);
-  }
-
-  resetDefenseGuard(actor: Enemy) {
-    const { team, squadId, role } = actor.cqb;
-    actor.cqb = new CqbBot(team, squadId, role);
-    actor.rifle = actor.primary;
-    actor.launcher?.reset();
-    actor.burstLeft = 0;
-    actor.grenadeCount = 2;
-    actor.grenadeCheckAt = 0;
-    actor.grenadeContactAt = -Infinity;
-    actor.recovering = false;
-    actor.seesPlayer = false;
-  }
-
-  private readonly defenseShot = new Vector3();
+  private readonly mortarImpactVector = new Vector3();
 
   private positionBotBoxes(actors: readonly Enemy[]) {
     for (const actor of actors) {
@@ -1505,6 +1503,7 @@ export class RangeCombat {
     this.targets.push(actor);
   }
   time = 0;
+  readonly playerCoverContacts: CoverContact[] = [];
   hitUntil = 0;
   shotUntil = 0;
   damageUntil = 0;
@@ -1521,22 +1520,25 @@ export class RangeCombat {
   }
 
   recordCorpse(position: NavPoint, yaw: number, team: Team, weapon: WeaponId, player = false) {
-    if (this.defenseBlast && this.corpses.length >= 80) this.corpses.shift();
     this.corpses.push({ x: position.x, y: position.y, z: position.z, yaw, team, weapon, player, faceUp: Math.random() < .5 });
   }
 
   private logKill(victim: Enemy | undefined, source: Team, shooter?: Enemy, weapon?: BattleWeapon, attackerName?: string) {
+    const supportWeapon = attackerName === airCannonAttacker ? '30MM CANON'
+      : attackerName === mortarAttacker ? '高爆迫击炮弹' : undefined;
     this.killFeed.unshift({
       id: ++this.nextKillId, until: this.time + 7,
-      killer: shooter ? `BOT-${shooter.botId}` : weapon === 'xm913' || weapon === 'm2qcb' ? 'XM30' : attackerName ?? this.playerName, source,
+      killer: supportWeapon ? attackerName! : shooter ? `BOT-${shooter.botId}`
+        : weapon === 'xm913' || weapon === 'm2qcb' ? 'XM30' : attackerName ?? this.playerName, source,
       victim: victim ? `BOT-${victim.botId}` : this.playerName, team: victim?.cqb.team ?? 'friendly', weapon,
+      weaponLabel: supportWeapon,
     });
     if (this.killFeed.length > 8) this.killFeed.pop();
   }
 
   private recordBotDeath(target: Enemy) {
     const team = target.cqb.team;
-    if (!this.defenseBlast || team === 'friendly') this.recordCorpse(target, target.yaw, team, target.rifle.id);
+    this.recordCorpse(target, target.yaw, team, target.rifle.id);
     this.score[team].deaths++;
     const squad = target.cqb.squadId;
     const duty = this.pushDuties.get(this.citySquadKey(team, squad));
@@ -1589,8 +1591,10 @@ export class RangeCombat {
   private readonly blastRay = new Vector3();
   private readonly bounceNormal = new Vector3();
 
-  private trace(arena: Arena, origin: Vector3, direction: Vector3, range: number, shooter?: Enemy, ignore?: number) {
-    const obstruction = arena.shotDistance(origin, direction, range, ignore);
+  private trace(arena: Arena, origin: Vector3, direction: Vector3, range: number, shooter?: Enemy, ignore?: number,
+    regionalImpact: number | null = null, ignoreBoundary = false) {
+    const obstacle = arena.shotDistance(origin, direction, range, ignore, ignoreBoundary);
+    const obstruction = regionalImpact === null ? obstacle : Math.min(regionalImpact, obstacle ?? Infinity);
     let distance = obstruction ?? range;
     let hit: { target: ReturnType<typeof makeTarget>; region: Region } | undefined;
     this.ray.set(origin, direction);
@@ -1609,20 +1613,18 @@ export class RangeCombat {
         hit = { target, region: part.region };
       }
     }
-    const crowd = shooter?.cqb.team === 'hostile' ? undefined : this.defenseCrowdTrace?.(origin, direction, distance);
-    return crowd ? { distance: crowd.distance, hit: undefined, crowd, blocked: false }
-      : { distance, hit, crowd: undefined, blocked: obstruction !== null };
+    return { distance, hit, blocked: obstruction !== null };
   }
 
   sightDistance(arena: Arena, origin: Vector3, direction: Vector3, range = 2500, ignore?: number) {
     const result = this.trace(arena, origin, direction, range, undefined, ignore);
-    return result.hit || result.crowd || result.blocked ? result.distance : null;
+    return result.hit || result.blocked ? result.distance : null;
   }
 
   reticlePoint(arena: Arena, origin: Vector3, direction: Vector3, out: Vector3) {
     const aim = this.trace(arena, origin, direction, this.rifle.id === 'repair' ? this.rifle.spec.range + 5 : this.rifle.spec.range);
     out.copy(origin).addScaledVector(direction, aim.distance);
-    if ((aim.hit || aim.crowd) && this.rifle.id === 'rpg7') out.y += rocketDrop(aim.distance);
+    if (aim.hit && this.rifle.id === 'rpg7') out.y += rocketDrop(aim.distance);
   }
 
   shotDirection(arena: Arena, origin: Vector3, direction: Vector3, muzzle: Vector3, out: Vector3, range = this.rifle.spec.range) {
@@ -1804,10 +1806,8 @@ export class RangeCombat {
     let turn = Math.atan2(Math.sin(yaw - vehicle.yaw), Math.cos(yaw - vehicle.yaw));
     const reverse = Math.abs(turn) > Math.PI / 2;
     if (reverse) turn -= Math.sign(turn) * Math.PI;
-    const aligned = Math.abs(turn) < .65;
     const cap = Math.min(vehicle.maxSpeed, Math.sqrt(vehicle.brakingRate * Math.max(0, Math.hypot(dx, dz) - .4)));
-    vehicle.drive(aligned && !reverse, aligned && reverse,
-      Math.max(-1, Math.min(1, turn * (vehicle.reversing ? -2.4 : 2.4))), dt, aligned ? cap : 0);
+    vehicle.driveAligned(turn, reverse, dt, cap);
     return true;
   }
 
@@ -1838,8 +1838,7 @@ export class RangeCombat {
     let turn = Math.atan2(Math.sin(plan.yaw - vehicle.yaw), Math.cos(plan.yaw - vehicle.yaw));
     const reverse = Math.abs(turn) > Math.PI / 2;
     if (reverse) turn -= Math.sign(turn) * Math.PI;
-    vehicle.drive(!reverse && Math.abs(turn) < .65, reverse && Math.abs(turn) < .65,
-      Math.max(-1, Math.min(1, turn * (reverse ? -2.4 : 2.4))), dt, 8);
+    vehicle.driveAligned(turn, reverse, dt, 8);
     return true;
   }
 
@@ -1910,6 +1909,12 @@ export class RangeCombat {
     this.launch(origin, direction, id, false, undefined, vehicle);
     this.notifyBotSound(arena, origin, 'friendly', true);
   }
+
+  fireAirCannon(origin: Vector3, direction: Vector3) {
+    this.launch(origin, direction, 'xm913', false, undefined, undefined, airCannonAttacker);
+  }
+
+  airTerrainImpact?: (origin: Vector3, direction: Vector3, range: number) => number | null;
 
   private readonly proximityPoint = new Vector3();
   private proximityHit(arena: Arena, position: Vector3, direction: Vector3, range: number, firingVehicle?: Transport) {
@@ -2030,7 +2035,9 @@ export class RangeCombat {
         if (travel <= 0) { this.projectiles.splice(index, 1); continue; }
         const direction = this.segment.multiplyScalar(1 / travel);
         const { shooter } = projectile;
-        const trace = this.trace(arena, position, direction, travel, shooter, projectile.firingVehicle?.collider.handle);
+        const airCannon = projectile.attackerName === airCannonAttacker;
+        const regionalImpact = airCannon ? this.airTerrainImpact?.(position, direction, travel) : null;
+        const trace = this.trace(arena, position, direction, travel, shooter, projectile.firingVehicle?.collider.handle, regionalImpact, airCannon);
         const vehicle = this.playerVehicle;
         const playerHit = this.health.hp > 0 && !vehicle && (enemy || shooter)
           ? arena.playerHitDistance(position, direction, trace.distance) : null;
@@ -2125,12 +2132,13 @@ export class RangeCombat {
         }
         projectile.traveled = nextTravel;
         projectile.remaining = Math.max(0, projectile.remaining - span * distance / travel);
-        if (hit || trace.crowd || blocked || proximity !== null || playerHit !== null || remoteId || projectile.remaining <= 0) projectile.stoppedAt = this.time;
-        if (explosive && projectile.stoppedAt !== null) {
+        const impacted = hit || blocked || proximity !== null || playerHit !== null || remoteId;
+        if (impacted || projectile.remaining <= 0) projectile.stoppedAt = this.time;
+        if (explosive && projectile.stoppedAt !== null && (!airCannon || impacted)) {
           this.explode(arena, position, direction, spec.damage, shooter, onHurt, id, projectile.firingVehicle, undefined, projectile.attackerName);
           this.notifyBotSound(arena, position);
           onSound?.('blast', position);
-        } else if (hit || trace.crowd || blocked || playerHit !== null || remoteId) {
+        } else if (hit || blocked || playerHit !== null || remoteId) {
           this.notifyBotSound(arena, position);
           this.impact = projectile.position.clone();
           this.impactUntil = this.time + 0.07;
@@ -2141,12 +2149,9 @@ export class RangeCombat {
         if (vehicleHit !== null && vehicle) vehicle.damage(spec.damage);
         if (remoteId && !explosive) this.onRemoteDamage?.(remoteId, spec.damage);
         if (!remoteId && playerHit !== null && enemy && !explosive) {
+          rememberCoverContact(this.playerCoverContacts, projectile.start, this.time);
           this.damagePlayer(spec.damage, 'hostile', shooter, id);
           this.damageUntil = this.time + 0.25;
-        }
-        if (trace.crowd && !explosive && playerHit === null && !remoteId) {
-          trace.crowd.damage(spec.damage);
-          if (!shooter) { this.hit = trace.crowd.region; this.hitUntil = this.time + .19; }
         }
         if (hit && !explosive && hit.target.cqb.team !== (shooter?.cqb.team ?? 'friendly')) {
           if (!shooter && hit.target.cqb.team === 'hostile') {
@@ -2155,8 +2160,7 @@ export class RangeCombat {
           }
           hit.target.flashUntil = this.time + 0.13;
           alertCqbBot(hit.target, projectile.previous.clone().addScaledVector(direction, -8), this.time, true, true, projectile.start);
-          this.damageTarget(hit.target, hit.region === 'head' && hit.target.zombie ? hit.target.health.maxHp
-            : spec.damage * (hit.region === 'head' ? spec.headMultiplier : 1),
+          this.damageTarget(hit.target, spec.damage * (hit.region === 'head' ? spec.headMultiplier : 1),
             shooter?.cqb.team ?? 'friendly', onHurt, shooter, id, projectile.attackerName);
         }
       }
@@ -2164,8 +2168,8 @@ export class RangeCombat {
     }
   }
 
-  defenseMortarImpact(arena: Arena, point: Vector3, crew?: Enemy) {
-    this.explode(arena, point, this.defenseShot.set(0, 0, 0), 180, crew, undefined, undefined, undefined, defenseMortarRadius);
+  mortarImpact(arena: Arena, point: Vector3, crew?: Enemy) {
+    this.explode(arena, point, this.mortarImpactVector.set(0, 0, 0), 180, crew, undefined, undefined, undefined, mortarRadius, mortarAttacker);
   }
 
   private explode(arena: Arena, position: Vector3, direction: Vector3, damage: number, shooter?: Enemy,
@@ -2177,12 +2181,12 @@ export class RangeCombat {
       this.blastRay.set(x, y, z).sub(origin);
       const distance = blastRadius === undefined ? this.blastRay.length() : Math.hypot(this.blastRay.x, this.blastRay.z);
       if (distance >= radius) return 0;
-      const obstructed = blastRadius === undefined && distance > .01 && arena.shotDistance(origin, this.blastRay.multiplyScalar(1 / distance), distance, ignore) !== null;
+      const obstructed = blastRadius === undefined && distance > .01
+        && arena.shotDistance(origin, this.blastRay.multiplyScalar(1 / distance), distance, ignore, attackerName === airCannonAttacker) !== null;
       return damage * (1 - distance / radius) * (obstructed ? .5 : 1);
     };
-    if (shooter?.cqb.team !== 'hostile') this.defenseBlast?.(blastDamage, origin, radius);
     for (const target of this.targets) {
-      if (target.health.hp === 0 || target.zombie === 'soldier' || target.cqb?.team === (shooter?.cqb?.team ?? 'friendly')) continue;
+      if (target.health.hp === 0 || target.cqb?.team === (shooter?.cqb?.team ?? 'friendly')) continue;
       const amount = blastDamage(target.x, target.y + 0.94, target.z);
       if (amount <= 0) continue;
       this.damageTarget(target, amount, shooter?.cqb.team ?? 'friendly', onHurt, shooter, blastRadius === undefined ? weapon : undefined, attackerName);
@@ -2213,6 +2217,8 @@ export class RangeCombat {
 
   reset() {
     this.disposePerception();
+    this.eliminationSquads.clear();
+    this.eliminationRetryAt = 0;
     this.squadFirst.clear();
     this.garrison.clear();
     this.pushDuties.clear(); this.pushSpawnCounts.clear(); this.pushSecuredEvents.length = 0; this.pushWave = this.pushReviewAt = 0;
@@ -2223,6 +2229,7 @@ export class RangeCombat {
     this.reports.hostile.clear();
     this.grenades.length = this.killFeed.length = this.rocketSmoke.length = 0;
     this.time = this.hitUntil = this.shotUntil = this.damageUntil = this.impactUntil = 0;
+    this.playerCoverContacts.length = 0;
     this.projectiles.length = 0;
     this.blasts.length = 0;
     this.impact = null;

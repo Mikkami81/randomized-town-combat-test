@@ -2,12 +2,13 @@ import { Vector3, type Camera } from 'three';
 import type { WeaponId } from './config';
 
 type Cue = 'rifle' | 'rocket' | 'report' | 'blast' | 'reload' | 'empty' | 'low' | 'foot' | 'hurt' | 'pass' | 'impact'
-  | 'engine' | 'tracks' | 'turret' | 'cannon' | 'cannonReport' | 'suona';
-type VehicleLoop = 'engine' | 'tracks' | 'turret';
+  | 'engine' | 'tracks' | 'turret' | 'cannon' | 'cannonReport' | 'suona' | 'airBuzz' | 'jetPass' | 'jetEngine' | 'airCannon';
+type VehicleLoop = 'engine' | 'tracks' | 'turret' | 'jetEngine' | 'airCannon';
 
 const duration: Record<Cue, number> = {
   rifle: .14, rocket: .46, report: .85, blast: 1.65, reload: .13, empty: .095, low: .10, foot: .23,
   hurt: .23, pass: .14, impact: .23, engine: 2, tracks: 2, turret: 1.5, cannon: .32, cannonReport: 1.25, suona: .46,
+  airBuzz: 1.1, jetPass: 3.2, jetEngine: 2, airCannon: .4,
 };
 const hurtRates = [.82, .94, 1.07, 1.22];
 const hurtHarmonics = Array.from({ length: 20 }, (_, index) => {
@@ -19,6 +20,7 @@ const hurtHarmonics = Array.from({ length: 20 }, (_, index) => {
 export class RangeSound {
   private context?: AudioContext;
   private output?: GainNode;
+  private flybyOutput?: GainNode;
   private readonly buffers = new Map<Cue, AudioBuffer>();
   private readonly loops = new Map<VehicleLoop, { source: AudioBufferSourceNode; gain: GainNode; pan: StereoPannerNode }>();
   private readonly forward = new Vector3();
@@ -43,7 +45,9 @@ export class RangeSound {
         this.output = context.createGain();
         this.output.gain.value = 0;
         this.output.connect(context.createDynamicsCompressor()).connect(context.destination);
-        for (const cue of ['engine', 'tracks', 'turret'] as const) this.loop(cue);
+        this.flybyOutput = context.createGain();
+        this.flybyOutput.connect(this.output);
+        for (const cue of ['engine', 'tracks', 'turret', 'jetEngine', 'airCannon'] as const) this.loop(cue);
         for (const cue of ['rifle', 'report', 'rocket', 'blast', 'pass', 'impact', 'hurt'] as const) this.buffer(cue);
       }
       void context.resume().catch(() => {});
@@ -72,6 +76,17 @@ export class RangeSound {
       const tone = (frequency: number) => Math.sin(t * frequency * Math.PI * 2);
       const decay = (rate: number) => Math.exp(-t * rate);
       switch (cue) {
+        case 'airBuzz': samples[i] = (.43 * medium + .26 * tone(140) + .2 * tone(70))
+          * Math.pow(.5 + .5 * tone(70), 2) * (1 - decay(42)) * decay(1.8); break;
+        case 'jetPass': samples[i] = (.55 * slow + .36 * medium + .11 * Math.sin(2 * Math.PI * (270 * t - 23 * t * t)))
+          * Math.sin(Math.PI * t / duration.jetPass) ** 2; break;
+        case 'jetEngine': samples[i] = .24 * slow + .22 * medium + .065 * tone(420) + .036 * tone(682) + .026 * tone(840); break;
+        case 'airCannon': {
+          const shot = (t * 70) % 1;
+          const pulse = (1 - Math.exp(-shot * 34)) * Math.exp(-shot * 4.6);
+          samples[i] = (1.1 * medium + .62 * n + .55 * tone(140) + .3 * tone(70)) * pulse;
+          break;
+        }
         case 'rifle': samples[i] = (.43 * n + .28 * tone(117)) * decay(38); break;
         case 'rocket': samples[i] = (.32 * medium + .28 * tone(54)) * decay(11)
           + .34 * n * (1 - decay(38)) * decay(9); break;
@@ -125,7 +140,7 @@ export class RangeSound {
           break;
         }
       }
-      if (cue === 'engine' || cue === 'tracks' || cue === 'turret') {
+      if (cue === 'engine' || cue === 'tracks' || cue === 'turret' || cue === 'jetEngine') {
         // A short fade at the loop boundary keeps procedural noise from clicking.
         samples[i] *= Math.min(1, t * 140, (seconds - t) * 140);
       }
@@ -177,7 +192,7 @@ export class RangeSound {
     source.playbackRate.value = rate;
     gain.gain.value = volume;
     panner.pan.value = pan;
-    source.connect(filter).connect(panner).connect(gain).connect(this.output);
+    source.connect(filter).connect(panner).connect(gain).connect(cue === 'jetPass' ? this.flybyOutput ?? this.output : this.output);
     source.onended = () => { source.disconnect(); filter.disconnect(); panner.disconnect(); gain.disconnect(); };
     source.start(context.currentTime + delay);
   }
@@ -204,6 +219,27 @@ export class RangeSound {
     const report = Math.max(0, 1 - (far.distance / 2600) ** 2) / (1 + far.distance / 285) ** 1.22;
     this.play('cannonReport', report * 1.04, rate, far.pan,
       Math.max(450, 3200 / (1 + far.distance / 245)), far.distance / 343 + .035);
+  }
+
+  airReport(position: Vector3, ambient: boolean) {
+    const { pan, distance } = this.spatial(position, 10000);
+    const gain = Math.max(0, 1 - distance / 10000) / (1 + distance / 1400);
+    const delay = distance / 343;
+    this.play('airBuzz', gain * .84, 1, pan, Math.max(520, 6500 / (1 + distance / 420)), delay);
+    if (ambient) for (const offset of [0, .19, .42])
+      this.play('blast', gain * .29, .78 + offset * .2, pan, 760, delay + .85 + offset);
+  }
+
+  jetPass(position: Vector3) {
+    const { pan, distance } = this.spatial(position, 32000);
+    const gain = Math.max(0, 1 - (distance / 32000) ** 2) / (1 + distance / 8200);
+    this.play('jetPass', gain * 1.22, 1, pan, Math.max(550, 4400 / (1 + distance / 3200)), distance / 343);
+  }
+
+  aircraft(throttle: number | undefined, firing: boolean) {
+    if (this.flybyOutput && this.context) this.flybyOutput.gain.setTargetAtTime(Number(throttle === undefined), this.context.currentTime, .02);
+    this.updateLoop('jetEngine', throttle === undefined ? 0 : .26 + throttle * .32, .8 + (throttle ?? 0) * .52, 0);
+    this.updateLoop('airCannon', firing ? 1.25 : 0, 1, 0, .009);
   }
 
   reload(stage: 'start' | 'finish') { this.play('reload', .8, stage === 'start' ? .82 : 1.32); }
@@ -248,11 +284,11 @@ export class RangeSound {
     this.updateLoop('turret', spatial.gain * motion * .14, .82 + motion * .35, spatial.pan);
   }
 
-  private updateLoop(cue: VehicleLoop, rateGain: number, rate: number, pan: number) {
+  private updateLoop(cue: VehicleLoop, rateGain: number, rate: number, pan: number, fade = .08) {
     const loop = this.loops.get(cue);
     if (!loop || !this.context) return;
     const now = this.context.currentTime;
-    loop.gain.gain.setTargetAtTime(rateGain, now, .08);
+    loop.gain.gain.setTargetAtTime(rateGain, now, fade);
     loop.source.playbackRate.setTargetAtTime(rate, now, .12);
     loop.pan.pan.setTargetAtTime(pan, now, .08);
   }

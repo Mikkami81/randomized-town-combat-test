@@ -18,9 +18,3 @@ export function startingVehicle(map: MapId, seed: string | undefined, chunk: Cit
 
 export const escortVehicle = 'xm30';
 export const checkpointEscortDelay = 10;
-
-export const defenseEquipment = {
-  playerVehicle: { kind: 'xm30', x: -657, z: 10, yaw: cityVehicleYaw, manualOnly: true },
-  guardVehicle: { kind: 'xm30', x: -638, z: 0, yaw: cityVehicleYaw, manualOnly: false },
-  mortars: [{ x: -635, z: 11 }, { x: -643, z: -14 }],
-} as const;

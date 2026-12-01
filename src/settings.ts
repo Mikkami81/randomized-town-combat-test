@@ -13,6 +13,8 @@ export type ShadowQuality = 'off' | 'low' | 'high';
 export interface Settings {
   horizontal: number;
   vertical: number;
+  flightSensitivity: number;
+  flightInstructor: number;
   aim: number;
   scopeAim: number;
   scopeAim1: number;
@@ -45,11 +47,12 @@ export interface Settings {
 const key = 'cover-lab.settings.v1';
 const powers = ['default', 'high-performance', 'low-power'] as const;
 const defaults: Settings = {
-  horizontal: 1, vertical: 1, aim: 0.65, scopeAim: 0.30, scopeAim1: .65, scopeAim2: .60, scopeAim4: .42,
+  horizontal: 1, vertical: 1, flightSensitivity: 1, flightInstructor: 1,
+  aim: 0.65, scopeAim: 0.30, scopeAim1: .65, scopeAim2: .60, scopeAim4: .42,
   volume: 1, showFps: false, invert: false,
   renderer: 'legacy', preset: 'medium', scale: presets.medium.scale, power: 'high-performance', lod: true,
   characterLodDistance: 100, sharpen: false, ambientOcclusion: false, bloom: false, antialias: 'msaa4', shadows: 'off', anisotropy: 8, skin: 'original',
-  lightingDistance: 100,
+  lightingDistance: 200,
   bindings: restoreBindings(null),
   optics: defaultOptics,
   attachments: {},
@@ -88,6 +91,8 @@ export function loadSettings(): Settings {
     return {
       horizontal: range(saved.horizontal, 0.1, 3, defaults.horizontal),
       vertical: range(saved.vertical, 0.1, 3, defaults.vertical),
+      flightSensitivity: range(saved.flightSensitivity, .25, 2, defaults.flightSensitivity),
+      flightInstructor: range(saved.flightInstructor, .5, 1.5, defaults.flightInstructor),
       aim: range(saved.aim, 0.1, 1.5, defaults.aim),
       scopeAim: scope8,
       scopeAim1: range(saved.scopeAim1, .05, 1.5, range(saved.aim, .1, 1.5, defaults.aim)),

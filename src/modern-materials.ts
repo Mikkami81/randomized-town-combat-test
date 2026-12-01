@@ -1,5 +1,26 @@
-import { BackSide, MeshBasicNodeMaterial, MeshStandardNodeMaterial, Sprite, SpriteNodeMaterial, type MeshStandardMaterial, type DataArrayTexture, type Texture, type Vector3, type BufferAttribute, type Node } from 'three/webgpu';
-import { emissive, materialColor, attribute, uniform, positionGeometry, texture, uv, vec2, vec3, vec4, float, mix, smoothstep, Fn, dFdx, dFdy, normalMap, instancedDynamicBufferAttribute, varying, cameraProjectionMatrix, modelViewMatrix, viewportSize } from 'three/tsl';
+import { BackSide, MeshBasicNodeMaterial, MeshLambertNodeMaterial, MeshStandardNodeMaterial, Sprite, SpriteNodeMaterial, type MeshLambertMaterial, type MeshStandardMaterial, type DataArrayTexture, type Texture, type Vector3, type BufferAttribute, type Node } from 'three/webgpu';
+import { diffuseColor, emissive, materialEmissive, materialColor, attribute, uniform, positionGeometry, positionWorld, texture, uv, vec2, vec3, vec4, float, mix, smoothstep, Fn, dFdx, dFdy, normalMap, instancedDynamicBufferAttribute, varying, cameraProjectionMatrix, modelViewMatrix, viewportSize } from 'three/tsl';
+import type { NightLighting } from './night-lighting';
+
+export function nightMaterial(base: MeshStandardMaterial | MeshStandardNodeMaterial | MeshLambertMaterial, bake: NightLighting) {
+  const shared = { color: base.color, map: base.map, vertexColors: base.vertexColors,
+    emissive: base.emissive, emissiveMap: base.emissiveMap, emissiveIntensity: base.emissiveIntensity,
+    side: base.side, flatShading: base.flatShading };
+  const mat = base instanceof MeshStandardNodeMaterial ? base : 'isMeshStandardMaterial' in base
+    ? new MeshStandardNodeMaterial({ ...shared, normalMap: base.normalMap, normalScale: base.normalScale,
+      roughness: base.roughness, metalness: base.metalness })
+    : new MeshLambertNodeMaterial(shared);
+  const origin = uniform(bake.origin.value), bounds = uniform(bake.bounds.value);
+  const weight = uniform(0).onRenderUpdate(() => bake.weight.value);
+  const p = positionWorld.xz.add(origin);
+  const coarse = p.add(32000).div(64000);
+  const fine = p.sub(bounds.xy).mul(bounds.zw);
+  const center = fine.sub(.5).abs();
+  const blend = smoothstep(0, .025, float(.5).sub(center.x.max(center.y)));
+  const radiance = mix(texture(bake.world, coarse).r, texture(bake.city, fine).r, blend);
+  mat.emissiveNode = materialEmissive.add(diffuseColor.rgb.mul(vec3(.24, .169, .11)).mul(radiance.mul(weight)));
+  return mat;
+}
 
 export function cloudMaterial(map: Texture, eye: Vector3, offset: Vector3, light: { value: number }) {
   const mat = new MeshBasicNodeMaterial({ transparent: true, depthWrite: false, side: BackSide, fog: false, toneMapped: false });

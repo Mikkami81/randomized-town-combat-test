@@ -3,12 +3,9 @@ import type { Arena } from './arena';
 import type { Enemy, RangeCombat } from './combat';
 
 type Point = { x: number; y: number; z: number };
-export const defenseMortarRadius = 20;
-export type MortarContact = Point & { target?: number };
-export type MortarMark = MortarContact & { until: number };
+export const mortarRadius = 20;
 export type MortarShell = { from: Vector3; to: Vector3; launched: number; lands: number; height: number; crew?: Enemy };
 
-// Scaled for the lighthouse map and its 15-minute round.
 const capacity = 60;
 const range = { min: 80, max: 2200 };
 
@@ -21,7 +18,7 @@ export function mortarShellPosition(shell: MortarShell, time: number, out: Vecto
   return out;
 }
 
-export class DefenseMortar {
+export class Mortar {
   readonly origin: Vector3;
   readonly sight: Vector3;
   ammo: number;
@@ -73,7 +70,7 @@ export function stepMortarShells(shells: MortarShell[], combat: RangeCombat, are
   for (let i = 0; i < shells.length; i++) {
     const shell = shells[i];
     if (combat.time < shell.lands) continue;
-    combat.defenseMortarImpact(arena, shell.to, shell.crew);
+    combat.mortarImpact(arena, shell.to, shell.crew);
     onImpact?.(shell.to);
     shells.splice(i--, 1);
   }

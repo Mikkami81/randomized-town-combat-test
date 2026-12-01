@@ -1,12 +1,12 @@
 import type { Vector3 } from 'three';
 import type { Arena } from './arena';
 import type { RangeCombat } from './combat';
-import { DefenseMortar, stepMortarShells, type MortarShell } from './defense-mortar';
+import { Mortar, stepMortarShells, type MortarShell } from './mortar';
 import { roadDistance } from './roads';
 import type { MortarFrame } from './shared-battle';
 
 export class PushMortar {
-  readonly mortars: [DefenseMortar];
+  readonly mortars: [Mortar];
   readonly shells: MortarShell[] = [];
   private nextSearch = 0;
   private sequence = 0;
@@ -23,12 +23,12 @@ export class PushMortar {
       position = { x, y, z };
       break;
     }
-    this.mortars = [new DefenseMortar(position, [], 0, 15, 0, Infinity)];
+    this.mortars = [new Mortar(position, [], 0, 15, 0, Infinity)];
   }
 
   reset() {
     const { position } = this.mortars[0];
-    this.mortars[0] = new DefenseMortar(position, [], 0, 15, 0, Infinity);
+    this.mortars[0] = new Mortar(position, [], 0, 15, 0, Infinity);
     this.shells.length = 0;
     this.nextSearch = 0;
   }

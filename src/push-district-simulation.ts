@@ -7,6 +7,11 @@ import type { Fleet } from './transport';
 type District = { patch: UrbanLayout; collision: ReturnType<Arena['prepareScenery']> };
 
 export function preparePushDistrictNavigation(arena: Arena, combat: RangeCombat, districts: readonly District[]) {
+  if (districts.length === 0) {
+    // Fixed maps already have the required collision and cover indexed.
+    combat.prepareNavigation(arena, true, Boolean(arena.layout.plannedGround?.fixedRegion));
+    return;
+  }
   const { layout } = arena;
   const architecture = [...(layout.architecture ?? []), ...districts.flatMap(({ patch }) => patch.architecture ?? [])];
   const navigationLayout: UrbanLayout = { ...layout,

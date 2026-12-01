@@ -2,7 +2,7 @@ import type { UrbanLayout } from './cqb';
 import { roadDistance, roadPoint, type Road } from './roads';
 
 type Point = { x: number; z: number };
-type Paint = 'asphalt' | 'dust' | 'line';
+type Paint = 'asphalt' | 'dust' | 'alley' | 'line';
 type Polygon = Point[];
 type Bounds = { minX: number; maxX: number; minZ: number; maxZ: number };
 const bounds = (p: Polygon): Bounds => ({ minX: Math.min(...p.map(v => v.x)), maxX: Math.max(...p.map(v => v.x)),
@@ -40,7 +40,7 @@ function subtract(polygon: Polygon, cover: Polygon): Polygon[] {
   return outside;
 }
 
-export function pushRoadTriangles(layout: Pick<UrbanLayout, 'roads' | 'plazas'>) {
+export function pushRoadTriangles(layout: Pick<UrbanLayout, 'roads' | 'plazas'>, alleys: readonly Road[] = []) {
   const shapes: { paint: Paint; corners: Polygon; bounds: Bounds }[] = [];
   const add = (paint: Paint, rect: Road) => {
     const corners = rectangle(rect);
@@ -63,10 +63,25 @@ export function pushRoadTriangles(layout: Pick<UrbanLayout, 'roads' | 'plazas'>)
       add('dust', { ...road, ...roadPoint(road, 0, flank * (road.d / 2 + .4)), d: .8 });
     }
   }
-  const triangles: Record<Paint, number[]> = { asphalt: [], dust: [], line: [] };
+  for (const alley of alleys) add('alley', alley);
+  const triangles: Record<Paint, number[]> = { asphalt: [], dust: [], alley: [], line: [] };
+  const covers = new Map<string, number[]>();
+  const buckets = function* ({ minX, minZ, maxX, maxZ }: Bounds) {
+    for (let z = Math.floor(minZ / 32); z <= Math.floor(maxZ / 32); z++)
+      for (let x = Math.floor(minX / 32); x <= Math.floor(maxX / 32); x++) yield x + ':' + z;
+  };
   for (const [i, shape] of shapes.entries()) {
     let pieces = [shape.corners];
-    for (let j = 0; j < i && pieces.length; j++) {
+    const nearby = new Set<number>();
+    for (const key of buckets(shape.bounds)) {
+      const entries = covers.get(key);
+      if (entries) {
+        for (const index of entries) nearby.add(index);
+        entries.push(i);
+      } else covers.set(key, [i]);
+    }
+    for (const j of [...nearby].sort((a, b) => a - b)) {
+      if (!pieces.length) break;
       const cover = shapes[j];
       if (!overlaps(shape.bounds, cover.bounds)) continue;
       pieces = pieces.flatMap(p => overlaps(bounds(p), cover.bounds) ? subtract(p, cover.corners) : [p]);

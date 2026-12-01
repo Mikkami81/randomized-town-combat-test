@@ -29,41 +29,45 @@ export function buildStreetGeometry(solids: UrbanLayout['solids'], origin: { x: 
   const materials = new Map(Object.entries(cqbColors).map(([name, color]) =>
     [name, new MeshLambertMaterial({ color })]));
   const materialTags = new Map([...materials].map(([key, value]) => [value, key as Surface]));
-  const chunks = new Map<string, Group>();
-  for (const { x, y, z, width, height, depth, material, shape, yaw = 0 } of solids) {
-    const key = streetCell(x, z);
-    let chunk = chunks.get(key);
-    if (!chunk) { chunk = new Group(); chunks.set(key, chunk); }
-    if (shape === 'tire-stack') {
-      const layers = Math.round(height / .25);
-      for (let i = 0; i < layers; i++) {
-        const mesh = new Mesh(tire, materials.get(material)!);
-        mesh.position.set(x, y - height / 2 + height * (i + .5) / layers, z);
-        mesh.scale.set(width, height / layers / .21, depth);
-        chunk.add(mesh);
-      }
-    } else if (shape === 'sandbag-wall') {
-      chunk.add(box(x, y, z, width * .79, height, depth, materials.get(material)!));
-      for (let row = 0; row < 9; row++) {
-        const rowHeight = height / 9;
-        for (let bag = 0; bag < 8; bag++) {
-          const offset = (bag + .5 + (row % 2 ? .23 : -.23)) * depth / 8 - depth / 2;
-          const tone = (row + bag * 3) % 5 === 0 ? 'sandstone' : 'sandWall';
-          const piece = box(x, y - height / 2 + (row + .5) * rowHeight, z + offset,
-            width * (row > 6 ? .90 : 1), rowHeight * .87, depth / 8 * .95, materials.get(tone)!);
-          piece.rotation.y = ((row + bag) % 3 - 1) * .045;
-          chunk.add(piece);
-        }
-      }
-    } else if (shape === 'cylinder' || shape === 'dome' || shape === 'arch') {
-      const mesh = new Mesh(shape === 'cylinder' ? tank : shape === 'dome' ? dome : arch, materials.get(material)!);
-      mesh.position.set(x, y, z); mesh.rotation.y = yaw;
-      if (shape === 'arch') mesh.scale.set((yaw ? depth : width) / 1.15, height / .65, (yaw ? width : depth) / .15);
-      else mesh.scale.set(width, shape === 'dome' ? height * 2 : height, depth);
-      chunk.add(mesh);
-    } else chunk.add(box(x, y, z, width, height, depth, materials.get(material)!));
+  const chunks = new Map<string, UrbanLayout['solids'][number][]>();
+  for (const solid of solids) {
+    const key = streetCell(solid.x, solid.z);
+    const chunk = chunks.get(key);
+    if (chunk) chunk.push(solid);
+    else chunks.set(key, [solid]);
   }
-  return [...chunks].map(([key, chunk]) => {
+  return [...chunks].map(([key, entries]) => {
+    const chunk = new Group();
+    for (const { x, y, z, width, height, depth, material, shape, yaw = 0 } of entries) {
+      if (shape === 'tire-stack') {
+        const layers = Math.round(height / .25);
+        for (let i = 0; i < layers; i++) {
+          const mesh = new Mesh(tire, materials.get(material)!);
+          mesh.position.set(x, y - height / 2 + height * (i + .5) / layers, z);
+          mesh.scale.set(width, height / layers / .21, depth);
+          chunk.add(mesh);
+        }
+      } else if (shape === 'sandbag-wall') {
+        chunk.add(box(x, y, z, width * .79, height, depth, materials.get(material)!));
+        for (let row = 0; row < 9; row++) {
+          const rowHeight = height / 9;
+          for (let bag = 0; bag < 8; bag++) {
+            const offset = (bag + .5 + (row % 2 ? .23 : -.23)) * depth / 8 - depth / 2;
+            const tone = (row + bag * 3) % 5 === 0 ? 'sandstone' : 'sandWall';
+            const piece = box(x, y - height / 2 + (row + .5) * rowHeight, z + offset,
+              width * (row > 6 ? .90 : 1), rowHeight * .87, depth / 8 * .95, materials.get(tone)!);
+            piece.rotation.y = ((row + bag) % 3 - 1) * .045;
+            chunk.add(piece);
+          }
+        }
+      } else if (shape === 'cylinder' || shape === 'dome' || shape === 'arch') {
+        const mesh = new Mesh(shape === 'cylinder' ? tank : shape === 'dome' ? dome : arch, materials.get(material)!);
+        mesh.position.set(x, y, z); mesh.rotation.y = yaw;
+        if (shape === 'arch') mesh.scale.set((yaw ? depth : width) / 1.15, height / .65, (yaw ? width : depth) / .15);
+        else mesh.scale.set(width, shape === 'dome' ? height * 2 : height, depth);
+        chunk.add(mesh);
+      } else chunk.add(box(x, y, z, width, height, depth, materials.get(material)!));
+    }
     const parts = new Map<Surface, Mesh[]>();
     for (const child of chunk.children as Mesh[]) {
       let surface = materialTags.get(child.material as MeshLambertMaterial)!;

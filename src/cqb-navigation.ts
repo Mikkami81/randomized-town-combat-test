@@ -12,7 +12,8 @@ type Candidate = { node: Node; cost: number; estimate: number };
 export type RouteSearch = Generator<void, NavPoint[]>;
 type RouteJob = { search: RouteSearch; start: NavPoint; goal: NavPoint; fallback: NavPoint; avoid?: NavPoint; group: string;
   reason: RouteReason; cpuMs: number; expires: number; started?: boolean; staleExposure?: boolean; result?: NavPoint[] };
-const laneCell = 12;
+const laneCell = 16;
+export const squadLaneClearance = 32;
 const offsets = [[1, 0], [-1, 0], [0, 1], [0, -1], [1, 1], [-1, -1], [1, -1], [-1, 1]];
 const distance = (a: NavPoint, b: NavPoint) => Math.hypot(a.x - b.x, a.y - b.y, a.z - b.z);
 
@@ -856,10 +857,10 @@ export class CqbNavigation {
   }
 
   private squadLaneDistance(squad: string, point: NavPoint) {
-    if (!this.lanes.size) return 20;
+    if (!this.lanes.size) return squadLaneClearance;
     const team = squad.split(':')[0] + ':';
     const x = Math.floor(point.x / laneCell), z = Math.floor(point.z / laneCell);
-    let gap = 20;
+    let gap = squadLaneClearance;
     for (let dx = -2; dx <= 2; dx++) for (let dz = -2; dz <= 2; dz++) {
       const samples = this.lanes.get(this.laneKey(x + dx, z + dz));
       if (!samples) continue;
@@ -874,7 +875,7 @@ export class CqbNavigation {
 
   squadLaneConflict(squad: string, from: NavPoint, path: readonly NavPoint[], goal: NavPoint) {
     return this.forRouteSamples(from, path, point => distance(point, from) >= 10 && distance(point, goal) >= 10
-      && this.squadLaneDistance(squad, point) < 20);
+      && this.squadLaneDistance(squad, point) < squadLaneClearance);
   }
 
   private squadLaneId(group: string) {
@@ -884,6 +885,8 @@ export class CqbNavigation {
 
   private *searchObjective(from: NavPoint, goal: NavPoint, fallback: NavPoint, avoid: NavPoint | undefined, group: string,
     exposure?: (point: NavPoint) => number): RouteSearch {
+    if (group.startsWith('rejoin:nearest:'))
+      return yield* this.search(from, goal, avoid, 12000, exposure, false, true, true);
     const squad = this.squadLaneId(group);
     const costs = new Map<string, number>();
     const laneCost = (point: NavPoint) => {
@@ -893,7 +896,7 @@ export class CqbNavigation {
       const previous = costs.get(key);
       if (previous !== undefined) return previous * threat;
       const separation = this.squadLaneDistance(squad, point);
-      const cost = 1 + (1 - separation / 20) * 8;
+      const cost = 1 + (1 - separation / squadLaneClearance) * 6;
       costs.set(key, cost);
       return cost * threat;
     };
@@ -910,7 +913,7 @@ export class CqbNavigation {
   }
 
   private *search(from: NavPoint, to: NavPoint, avoid: NavPoint | undefined, maxExpanded: number,
-    laneCost?: (point: NavPoint) => number, allowProgress = false, playerDeparture = false): RouteSearch {
+    laneCost?: (point: NavPoint) => number, allowProgress = false, playerDeparture = false, nearest = false): RouteSearch {
     this.syncScenery();
     const limits = this.preparedPush
       ? { frontier: this.arena.navigationFrontier(), gates: this.arena.navigationBarriers() } : undefined;
@@ -923,7 +926,8 @@ export class CqbNavigation {
       && clear(from, to) && (!playerDeparture || this.playerHasFloor(from, to)) && this.arena.botSegment(from, to, false, playerDeparture)) return [to];
     const starts = yield* this.connections(from, node => clear(from, node), playerDeparture);
     const goals = new Set(yield* this.connections(to, node => clear(node, to) && (!playerDeparture || this.playerHasFloor(node, to))));
-    if (!starts.length || !goals.size && !allowProgress) return [];
+    if (!starts.length) return nearest ? [{ ...from }] : [];
+    if (!goals.size && !allowProgress && !nearest) return [];
     const pending = new Frontier();
     const costs = new Map<Node, number>();
     for (const start of starts) {
@@ -935,7 +939,7 @@ export class CqbNavigation {
     const closed = new Set<Node>();
     let end: Node | undefined;
     let reachedGoal = false;
-    let remaining = span - 6;
+    let remaining = nearest ? span : span - 6;
     for (let expanded = 0; expanded < maxExpanded;) {
       const candidate = pending.pop();
       if (!candidate) break;
@@ -948,10 +952,10 @@ export class CqbNavigation {
         reachedGoal = true;
         break;
       }
-      if (allowProgress && distance(node, to) < remaining) {
+      if ((allowProgress || nearest) && distance(node, to) < remaining) {
         remaining = distance(node, to);
         end = node;
-        if (span - remaining >= 45) break;
+        if (allowProgress && span - remaining >= 45) break;
       }
       for (const next of this.neighbors(node)) {
         if (closed.has(next) || !clear(node, next) || playerDeparture && !this.playerHasFloor(node, next)) continue;
@@ -963,7 +967,7 @@ export class CqbNavigation {
       }
       yield;
     }
-    if (!end) return [];
+    if (!end) return nearest ? [{ ...from }] : [];
     const path: NavPoint[] = reachedGoal ? [to] : [];
     for (let point: Node | undefined = end; point; point = previous.get(point)) path.push(point);
     const costOfLeg = (a: NavPoint, b: NavPoint) => {

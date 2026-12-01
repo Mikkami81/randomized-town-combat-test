@@ -1,10 +1,11 @@
 import { MathUtils, Vector3 } from 'three';
+import { exposedCoverThreat, coverThreats, rememberCoverContact, type CoverContact } from './cover-safety';
 import type { Arena, Block } from './arena';
 import type { BotReport, Enemy } from './combat';
 import { controls, gaitStep, grenade, movementPace, rocketBlastRadius, rocketDrop } from './config';
 import { coverLevel } from './cover';
 import { clearsBot, type CqbRouteQueue, type NavPoint } from './cqb-navigation';
-import { memberOrderGoal, memberOrderArrived, squadDistance, type SquadState } from './squad-first';
+import { memberOrderGoal, memberOrderArrived, squadDeploymentReach, squadDistance, type SquadState } from './squad-first';
 import { spreadBotShot } from './bot-shot';
 import { buildingPostRank, buildingWatchTime } from './building-defense';
 import { insideCheckpoint } from './checkpoint';
@@ -33,7 +34,7 @@ export type BotNavigation = { floors: readonly number[]; path(from: NavPoint, to
   onVehicleRocketAim?: (handle: number, muzzle: Vector3) => void;
   deploymentPath?: (goal: NavPoint, cost?: (point: NavPoint) => number) => NavPoint[] | undefined;
   cancelDeployment?: () => void;
-  rejoinPath?: (goal: NavPoint) => NavPoint[] | undefined;
+  rejoinPath?: (goal: NavPoint, nearest?: boolean) => NavPoint[] | undefined;
   cancelRejoin?: () => void;
 };
 
@@ -99,6 +100,7 @@ export class CqbBot {
   path: NavPoint[] = [];
   blocked = 0;
   movementProgress?: { goal: NavPoint; best: number; since: number };
+  obstructionRecovery?: { goal: NavPoint; avoid?: NavPoint; until: number };
   stall?: { anchor: NavPoint; deadline: number; phase: 'watch' | 'queued' | 'retry' };
   routeSamples: NavPoint[] = [];
   sampleRouteAt = 0;
@@ -158,6 +160,10 @@ export class CqbBot {
   squadDeploymentStarted = 0;
   nextSquadCoverCheck = 0;
   nextFireLaneCheck = 0;
+  nextCoverSafetyCheck = 0;
+  readonly coverContacts: CoverContact[] = [];
+  searchingBuilding = false;
+  privateClearance?: { zone: NavPoint; attempt: number };
   nextCoverUpgrade = 0;
   coverWithoutLane = false;
   deploymentFallback = false;
@@ -334,6 +340,7 @@ export function alertCqbBot(actor: Enemy, origin: Vector3, now: number, suppress
   const bot = actor.cqb;
   if (!bot) return;
   const threat = shooter ?? origin;
+  if (shooter && (suppress || damaged || evade)) rememberCoverContact(bot.coverContacts, shooter, now);
   if (!bot.playerRushing && (suppress || damaged || evade)) {
     bot.safeAfter = now + cqbEngagement.suppressionHold;
     if (!bot.seekingEmergencyCover && (!bot.cover || bot.state === 'cover')) {
@@ -516,6 +523,7 @@ function resetStalledRoute(bot: CqbBot, now: number, failed?: NavPoint) {
   bot.routeSamples.length = 0;
   bot.escapePoint = undefined;
   bot.movementProgress = undefined;
+  bot.obstructionRecovery = undefined;
   bot.blocked = 0;
   bot.entry = undefined;
   bot.entryUsed = false;
@@ -562,6 +570,15 @@ function deploymentFireLanes(actor: Enemy, squad: SquadState, now: number) {
   return lanes;
 }
 
+function shelterThreats(bot: CqbBot, primary: NavPoint | undefined, now: number, squad?: SquadState) {
+  return coverThreats([
+    primary, ...bot.coverContacts.filter(contact => now - contact.at <= 5).map(contact => contact.point),
+    ...squad?.contacts.filter(contact => now - contact.seenAt <= 4 && contact.actor.health.hp > 0
+      && !contact.actor.cqb.retreatExited).map(contact => contact.point) ?? [],
+    squad?.human && now - squad.human.at <= 4 ? squad.human.point : undefined,
+  ]);
+}
+
 function leaveRoad(actor: Enemy, threat: Vector3, arena: BotWorld, vehicleRisk?: (point: NavPoint) => number) {
   const away = Math.atan2(actor.z - threat.z, actor.x - threat.x);
   let fallback: NavPoint | undefined;
@@ -583,7 +600,9 @@ function findShelter(actor: Enemy, bots: readonly Enemy[], arena: BotWorld, nav:
   const bot = actor.cqb!;
   const city = arena.map !== 'cqb';
   const indoorOrder = nav.squadOrder?.playerOrder && nav.squadOrder.command?.kind === 'deploy';
-  const building = reviewBuilding ?? (!urgent ? arena.buildingAt?.(actor) : undefined);
+  const building = reviewBuilding ?? nav.squadOrder?.clearedBuilding ?? (!urgent ? arena.buildingAt?.(actor) : undefined);
+  const quietBuilding = Boolean(building && deployment && !seekView && !fireLanes);
+  const hazards = shelterThreats(bot, quietBuilding ? undefined : threat, now, nav.squadOrder);
   const inside = building ? (point: NavPoint) => insideCheckpoint(building, point)
     : indoorOrder || bot.defendedObjective && (!deployment || bot.isLeader) ? nav.atObjective : undefined;
   const buildingDefense = Boolean(building || deployment && nav.objective && arena.buildingAt?.(nav.objective));
@@ -601,6 +620,11 @@ function findShelter(actor: Enemy, bots: readonly Enemy[], arena: BotWorld, nav:
     && (other.cqb.team === bot.team ? other.cqb.cover || other.cqb.squadDeployment
     : gap(actor, other) <= reach + 3));
   const reservedAt = shelterReservations(actor, reserved);
+  const alliedShelters = deployment ? reserved.filter(other => other !== actor && other.cqb.team === bot.team)
+    .flatMap(other => {
+      const shelter = other.cqb.cover ?? other.cqb.squadDeployment;
+      return shelter ? [shelter.hide] : [];
+    }) : [];
   const canClimb = !urgent && !actor.recovering && (buildingDefense || bot.independent || !reserved.some(other => other !== actor
     && other.cqb.team === bot.team && other.cqb.squadId === bot.squadId
     && other.cqb.state === 'cover' && (other.cqb.cover?.hide.y ?? other.y) > other.y + .4));
@@ -609,10 +633,15 @@ function findShelter(actor: Enemy, bots: readonly Enemy[], arena: BotWorld, nav:
   const nearby = deployment && nav.squadOrder && deploymentAnchor !== actor
     ? nav.squadOrder.cover.filter(block => Math.hypot(block.x - actor.x, block.z - actor.z) <= reach + Math.max(block.width, block.depth) / 2)
     : arena.nearbyCover(actor.x, actor.z, reach);
-  const candidates = city ? nearby.map(block => {
+  const candidates = city ? nearby.filter(block => !building || insideCheckpoint(building, {
+    x: block.x, y: block.walkLevel ?? block.base ?? building.y, z: block.z,
+  })).map(block => {
     const travel = Math.hypot(block.x - actor.x, block.z - actor.z);
-    const progress = advanceDistance - Math.hypot(block.x - threat.x, (block.walkLevel ?? actor.y) - threat.y, block.z - threat.z);
-    return { block, score: travel + (buildingDefense ? 24 * buildingPostRank(block.holdCover) : 0) - (advance ? progress * .75 : Math.max(0, progress) * .22) };
+    const floor = block.walkLevel ?? actor.y;
+    const progress = advanceDistance - Math.hypot(block.x - threat.x, floor - threat.y, block.z - threat.z);
+    // Give reachable windows and doorways a search slot even when a building has many roof edges.
+    const priority = buildingDefense ? 5 * buildingPostRank(block.holdCover) + 3 * Math.abs(floor - actor.y) : 0;
+    return { block, score: travel + priority - (advance ? progress * .75 : Math.max(0, progress) * .22) };
   }).sort((a, b) => a.score - b.score) : undefined;
   const batchSize = 24;
   const batch = candidates ? bot.coverBatch % Math.max(1, Math.ceil(candidates.length / batchSize)) : 0;
@@ -628,11 +657,12 @@ function findShelter(actor: Enemy, bots: readonly Enemy[], arena: BotWorld, nav:
     const elevated = (!city || roof) && floor > actor.y + .4;
     if (top - floor < .65 || (block.base ?? 0) - floor > 1.2 || (elevated && !canClimb)) continue;
     for (const { nx, nz, offset } of block.coverSlots ?? markCoverSlots(block)) {
-      if ((threat.x - block.x) * nx + (threat.z - block.z) * nz >= 0) continue;
+      if (!(quietBuilding && block.holdCover) && (threat.x - block.x) * nx + (threat.z - block.z) * nz >= 0) continue;
       const normal = (nx ? block.width : block.depth) / 2 + .43;
       const width = (nx ? block.depth : block.width) / 2;
       const hide = { x: block.x + nx * normal - nz * offset, y: floor, z: block.z + nz * normal + nx * offset };
-      if (city && !roof) hide.y = arena.botGround(hide.x, hide.z);
+      if (city && !roof) hide.y = block.holdCover || block.furnitureCover
+        ? arena.surfaceHeight(hide.x, hide.z, floor + .24) : arena.botGround(hide.x, hide.z);
       const height = top - hide.y;
       if (height < .65) continue;
       const low = coverLevel(height) === 'low';
@@ -651,16 +681,17 @@ function findShelter(actor: Enemy, bots: readonly Enemy[], arena: BotWorld, nav:
       if (reservedAt(hide, true, block)
         || Math.abs(arena.surfaceHeight(hide.x, hide.z, hide.y + .25) - hide.y) > .12
         || !arena.canOccupy(hide.x, hide.y + .06, hide.z)
-        || sight(arena, hideEye, threat)) continue;
+        || exposedCoverThreat(arena, hide, hideEye.y - hide.y, hazards)) continue;
       const exposedToVehicle = (nav.vehicleRisk?.(hide) ?? 1) > 1;
       const escortDistance = nav.escort ? gap(hide, nav.escort) : 0;
       if (!urgent && escortDistance > 84 && nav.escort && escortDistance > gap(actor, nav.escort)) continue;
       const indoors = travel <= 32 && (arena.isIndoor?.(hide) ?? false);
       const outdoorTier = buildingDefense ? buildingPostRank(block.holdCover) : Number(!indoors);
+      const crowding = alliedShelters.reduce((cost, point) => Math.max(cost, Math.max(0, 7.5 - gap(hide, point)) * 2.6), 0);
       const rank = travel + Math.max(0, escortDistance - 42) * .65 + Math.max(0, -progress) * (elevated && prefersClimb ? .8 : 2.6)
         - Math.max(0, progress) * .52 + (elevated ? 6 : 0)
         + (city && !actor.recovering ? Math.max(0, targetDistance - cityEngagementRange) * 1.6 : 0)
-        + (exposedToVehicle ? 38 : 0) - (block.coverSlots ? 3 : 0);
+        + (exposedToVehicle ? 38 : 0) - (block.coverSlots ? 3 : 0) + crowding;
       const hiding = { block, hide, peek: hide, height, backYaw: Math.atan2(-nx, -nz),
         leanRoom: MathUtils.clamp((width - Math.abs(offset) - .45) / .75, 0, 1), canPeek: false };
       const fallback = !seekView || (!bot.cover && !recentlyMoved) || progress >= sightSearch.progress;
@@ -673,14 +704,15 @@ function findShelter(actor: Enemy, bots: readonly Enemy[], arena: BotWorld, nav:
         const peek = low ? hide : {
           x: block.x + nx * normal - nz * along, y: hide.y, z: block.z + nz * normal + nx * along,
         };
-        if ((city && !roof) && !low) peek.y = arena.botGround(peek.x, peek.z);
+        if (city && !roof && !low) peek.y = block.holdCover || block.furnitureCover
+          ? arena.surfaceHeight(peek.x, peek.z, floor + .24) : arena.botGround(peek.x, peek.z);
         if (!low && reservedAt(peek, false, block)) continue;
         if (inside && !staysInside(hide, [peek], inside)) continue;
         if (!low && !arena.botSegment(hide, peek)) continue;
         const muzzle = at(peek, low ? Math.max(1.12, height + .10) : 1.35);
         const hasTargetView = fireLanes
           ? fireLanes.some(target => gap(muzzle, target) <= cqbEngagement.squadSight && sight(arena, muzzle, target)
-            && (target === threat || !sight(arena, hideEye, target)))
+            && (gap(target, threat) < .12 || !sight(arena, hideEye, target)))
           : sight(arena, muzzle, threat);
         // A nearby upper window can be an observation point while the tracked target is out of sight.
         const canObserve = !fireLanes && !hasTargetView && fallback
@@ -832,16 +864,21 @@ function columnPredecessor(actor: Enemy, squad: SquadState) {
   return slot === 0 || previous < 0 ? squad.leader : squad.members[previous] ?? squad.leader;
 }
 
+function columnGap(actor: Enemy) {
+  return 4.4 + (actor.botId % 5) * .35;
+}
+
 function trailLimit(actor: Enemy, squad: SquadState) {
   const predecessor = columnPredecessor(actor, squad);
   const head = squad.trail.at(-1)?.distance ?? 0;
   const progress = predecessor === squad.leader ? head
     : predecessor.cqb.squadTrail === squad.trail ? predecessor.cqb.squadProgress : undefined;
-  return Math.min(head - 1.25, (progress ?? head - 1.75) - 1.4);
+  const spacing = columnGap(actor);
+  return Math.min(head - spacing, (progress ?? head - spacing) - spacing);
 }
 
 function trailRejoin(actor: Enemy, squad: SquadState, bypassQueue = false) {
-  const limit = bypassQueue ? (squad.trail.at(-1)?.distance ?? 0) - 2.4 : trailLimit(actor, squad);
+  const limit = bypassQueue ? (squad.trail.at(-1)?.distance ?? 0) - columnGap(actor) : trailLimit(actor, squad);
   for (let index = squad.trail.length - 1; index >= 0; index--) {
     const entry = squad.trail[index];
     if (entry.distance <= limit && (!actor.cqb.rejectedRejoin || gap(entry.point, actor.cqb.rejectedRejoin) >= 1)) return entry.point;
@@ -876,13 +913,36 @@ function formationPoint(actor: Enemy, squad: SquadState, arena: BotWorld) {
   for (let index = 0; index < trail.length; index++) {
     const entry = trail[index];
     if (entry.distance + .01 < bot.squadProgress) continue;
-    if (entry.distance > furthest) break;
+    if (entry.distance > furthest) {
+      const previous = trail[index - 1];
+      if (previous && !previous.point.doorway && !entry.point.doorway && !previous.point.stair && !entry.point.stair) {
+        const fraction = (furthest - previous.distance) / (entry.distance - previous.distance);
+        const point = at(previous.point, 0).lerp(entry.point, fraction);
+        if (gap(actor, point) > .13 && arena.botSegment(actor, point)) return point;
+      }
+      break;
+    }
     bot.squadProgress = entry.distance;
     const next = trail[index + 1];
     const onward = next && next.distance <= furthest ? next.point : undefined;
     const passed = entry.point.doorway ? passedDoorway(actor, entry.point, onward, arena.botSegment)
       : gap(actor, entry.point) <= .42;
-    if (!passed) return entry.point;
+    if (!passed) {
+      let aim = entry.point;
+      const horizon = Math.min(furthest, entry.distance + 2.4);
+      for (let ahead = index + 1; !aim.doorway && !aim.stair && ahead < trail.length; ahead++) {
+        const next = trail[ahead];
+        const prior = trail[ahead - 1];
+        if (prior.distance >= horizon || next.point.doorway || next.point.stair) break;
+        const point = next.distance <= horizon ? next.point
+          : at(prior.point, 0).lerp(next.point, (horizon - prior.distance) / (next.distance - prior.distance));
+        const bx = point.x - actor.x, bz = point.z - actor.z;
+        const offset = Math.abs((entry.point.x - actor.x) * bz - (entry.point.z - actor.z) * bx);
+        if (offset > .27 * Math.hypot(bx, bz)) break;
+        aim = point;
+      }
+      return aim !== entry.point && arena.botSegment(actor, aim) ? aim : entry.point;
+    }
     bot.squadProgress = entry.distance + .011;
   }
   if (squad.phase !== 'march' && squad.anchor) return squad.anchor;
@@ -903,18 +963,68 @@ function deploymentCost(arena: BotWorld, squad: SquadState, point: NavPoint) {
   return cost;
 }
 
+function buildingSearchStep(actor: Enemy, squad: SquadState, arena: BotWorld, nav: BotNavigation, now: number) {
+  const bot = actor.cqb;
+  const { site, zones } = squad.clearance!;
+  if (!zones.length) {
+    bot.path = [];
+    return;
+  }
+  let search = bot.privateClearance;
+  if (!search || !zones.some(zone => gap(zone, search!.zone) < .2)) {
+    const closest = zones.reduce((a, b) => gap(actor, a) <= gap(actor, b) ? a : b);
+    bot.path = [];
+    if (search) nav.cancelRejoin?.();
+    search = bot.privateClearance = { zone: closest, attempt: 0 };
+  }
+  if (!bot.path.length && now >= actor.walkAt && now >= bot.nextPlan) {
+    if (zones.length > 1 && search.attempt >= 9) {
+      const index = zones.findIndex(zone => gap(zone, search!.zone) < .2);
+      search.zone = zones[(index + 1) % zones.length];
+      search.attempt = 0;
+    }
+    const offset = (search.attempt + actor.botId) * 2.399963;
+    const radius = search.attempt % 3 === 2 ? 0 : search.attempt % 2 === 0 ? 1.1 : 2.1;
+    const goal = { ...search.zone, x: search.zone.x + Math.cos(offset) * radius, z: search.zone.z + Math.sin(offset) * radius };
+    if (!insideCheckpoint(site, goal) || !arena.canOccupy(goal.x, goal.y + .06, goal.z) || gap(actor, goal) < .55) {
+      search.attempt++;
+      bot.nextPlan = now + .15;
+    } else {
+      const route = gap(actor, goal) < 18 && arena.botSegment(actor, goal, false, true) ? [goal] : nav.rejoinPath
+        ? nav.rejoinPath(goal) : nav.path(actor, goal);
+      if (route?.length) bot.path = route;
+      else if (route) { search.attempt++; bot.nextPlan = now + .38; }
+    }
+  }
+  if (bot.path.length) bot.state = 'follow';
+  return bot.path[0];
+}
+
 export function stepCqbBot(actor: Enemy, bots: readonly Enemy[], arena: BotWorld, nav: BotNavigation,
   routes: CqbRouteQueue<CqbBot>, now: number, dt: number, aimHeight: number, playerAlive: boolean,
   canFire: (origin: Vector3, direction: Vector3, distance: number) => boolean,
   fire: (origin: Vector3, direction: Vector3, target?: Enemy) => void) {
   const bot = actor.cqb!;
   const squad = nav.squadOrder;
+  const clearing = squad?.phase === 'clear' && Boolean(squad.clearance);
   const memberGoal = squad && memberOrderGoal(squad, actor);
   const memberMarch = Boolean(memberGoal && squad!.phase === 'march');
-  const orderedEntry = Boolean(squad?.playerOrder && squad.command?.kind === 'deploy' && squad.command.contains
-    && !squad.command.contains(actor));
-  const orderedRush = Boolean(squad?.playerOrder && (squad.phase === 'march' || orderedEntry));
-  bot.playerRushing = orderedRush;
+  const assignedBuilding = squad?.clearedBuilding;
+  const orderedEntry = !clearing && (assignedBuilding ? !insideCheckpoint(assignedBuilding, actor)
+    : Boolean(squad?.playerOrder && squad.command?.kind === 'deploy' && squad.command.contains && !squad.command.contains(actor)));
+  const orderedRush = Boolean(orderedEntry || squad?.playerOrder && squad.phase === 'march');
+  bot.playerRushing = orderedRush || clearing;
+  if (bot.searchingBuilding !== clearing) {
+    bot.searchingBuilding = clearing;
+    nav.cancelRejoin?.();
+    if (bot.cover) releaseShelter(bot, now);
+    bot.path = [];
+    bot.squadDeployment = bot.squadRejoin = bot.squadWaypoint = undefined;
+    bot.privateClearance = undefined;
+    bot.escapePoint = undefined;
+    bot.seekingEmergencyCover = false;
+    bot.nextPlan = bot.nextSense = now;
+  }
   if (squad && bot.squadRevision !== squad.revision) {
     bot.squadRevision = squad.revision;
     if (bot.squadRejoin) nav.cancelRejoin?.();
@@ -1018,15 +1128,20 @@ export function stepCqbBot(actor: Enemy, bots: readonly Enemy[], arena: BotWorld
     const previous = bot.observed;
     let observed: Vector3 | undefined;
     const armor = arena.vehicleTarget;
-    const vehicle = bot.team === 'hostile' && armor && (!armor.explosiveOnly
+    const vehicle = !clearing && bot.team === 'hostile' && armor && (!armor.explosiveOnly
       || actor.launcher && now >= bot.rocketAt || actor.grenadeCount && gap(actor, armor.position) <= grenade.botReach)
       ? visibleVehicle(arena, eye) : undefined;
     if (!actor.seesPlayer && bot.sighting && now - bot.sighting.seenAt <= 8 && bot.observed !== 'vehicle')
       bot.nextTargetSearch = now;
-    const close = !vehicle && (squad || now < bot.nextTargetSearch)
+    const site = clearing ? squad!.clearance!.site : undefined;
+    const inside = site ? (point: NavPoint) => insideCheckpoint(site, point) && point.y < site.y + site.floors * 3 - .2 : undefined;
+    const localEnemy = inside && nearestVisibleTarget(actor,
+      (nav.nearbyActors?.(actor, 40) ?? bots).filter(inside), arena, eye, aimHeight, playerAlive && inside(arena.position),
+      undefined, undefined, 40, nav.targetLoad);
+    const close = localEnemy ?? (!vehicle && (squad || now < bot.nextTargetSearch)
       ? nearestVisibleTarget(actor, nav.nearbyActors?.(actor, immediateThreatRange) ?? bots,
         arena, eye, aimHeight, playerAlive, undefined, undefined, immediateThreatRange, nav.targetLoad)
-      : undefined;
+      : undefined);
     if (vehicle) {
       bot.observedActor = undefined;
       bot.observed = 'vehicle';
@@ -1122,7 +1237,8 @@ export function stepCqbBot(actor: Enemy, bots: readonly Enemy[], arena: BotWorld
   const contact = actor.seesPlayer ? bot.sighting ?? bot.contact
     : teamReport && (!ownContact || teamReport.seenAt >= ownContact.seenAt || now - ownContact.seenAt > 3) ? teamReport : ownContact;
   const underFire = now < bot.suppressedUntil || Boolean(nav.objective && now < bot.safeAfter);
-  const defending = Boolean(!memberMarch && nav.objective && nav.atObjective?.(actor));
+  const defending = Boolean(!clearing && !memberMarch && nav.objective && (assignedBuilding
+    ? insideCheckpoint(assignedBuilding, actor) : nav.atObjective?.(actor)));
   if (defending && bot.defendedObjective !== nav.objective && nav.atObjective) {
     bot.defendedObjective = nav.objective;
     bot.nextPlan = now;
@@ -1141,6 +1257,22 @@ export function stepCqbBot(actor: Enemy, bots: readonly Enemy[], arena: BotWorld
     ?? (squad?.human && now - squad.human.at <= 4 ? squad.human.point : undefined);
   const known = underFire || bot.seekingEmergencyCover ? bot.threat ?? tracked ?? sharedSight
     : actor.seesPlayer ? tracked ?? sharedSight : sharedSight ?? tracked;
+  if (!orderedRush && bot.cover && now >= bot.nextCoverSafetyCheck) {
+    bot.nextCoverSafetyCheck = now + .65 + actor.botId % 5 * .07;
+    const immediate = actor.seesPlayer || underFire || now < bot.threatUntil ? known
+      : sharedSight ?? (contact && now - contact.seenAt < 4 ? tracked : undefined);
+    const hazards = shelterThreats(bot, immediate, now, squad);
+    const { hide, height } = bot.cover;
+    const exposure = exposedCoverThreat(arena, hide, coverLevel(height) === 'high' ? 1.43 : .85, hazards);
+    if (exposure) {
+      if (bot.squadDeployment) nav.cancelDeployment?.();
+      bot.squadDeployment = undefined;
+      releaseShelter(bot, now);
+      bot.seekingEmergencyCover = true;
+      bot.threat = at(exposure, 0);
+      if (squad) { squad.deployed.delete(actor); if (squad.phase === 'hold') squad.phase = 'deploy'; }
+    }
+  }
   const onRoad = arena.map !== 'cqb' && Boolean(arena.isRoad?.(actor));
   const recentSight = bot.sighting && now - bot.sighting.seenAt <= sightSearch.wait
     && gap(actor, bot.sighting.point) <= cityEngagementRange;
@@ -1154,7 +1286,7 @@ export function stepCqbBot(actor: Enemy, bots: readonly Enemy[], arena: BotWorld
   const canLeaveCover = Boolean(nav.objective && !defending && bot.cover && !committedTactical
     && !inCombat && !underFire && !actor.recovering && now >= bot.holdCoverUntil
     && bot.threatUntil <= now && bot.suppressedUntil <= now);
-  if (!orderedRush && underFire && !bot.cover && (bot.state === 'follow' || bot.state === 'advance'
+  if (!clearing && !orderedRush && underFire && !bot.cover && (bot.state === 'follow' || bot.state === 'advance'
     || bot.state === 'spread' || bot.state === 'flank')) {
     bot.path = [];
     bot.state = 'aim';
@@ -1167,7 +1299,7 @@ export function stepCqbBot(actor: Enemy, bots: readonly Enemy[], arena: BotWorld
   const restingToHeal = actor.recovering && Boolean(bot.cover);
   const emergency = Boolean(!orderedRush && squad && (bot.seekingEmergencyCover || underFire || bot.threatUntil > now || actor.recovering
     || actor.seesPlayer && bot.sighting && gap(actor, bot.sighting.point) <= 14));
-  const squadControlled = Boolean(squad?.command && !emergency);
+  const squadControlled = Boolean(squad?.command && (!emergency || clearing));
   const protectedView = Boolean(!squadControlled && known && bot.cover && coverHasView(arena, bot.cover, known)
     && !sight(arena, at(bot.cover.hide, .85), known));
   const seekView = !squadControlled && !underFire && !protectedView
@@ -1207,7 +1339,7 @@ export function stepCqbBot(actor: Enemy, bots: readonly Enemy[], arena: BotWorld
     }
   }
 
-  const individualDeployment = Boolean(squad?.playerOrder?.memberGoals);
+  const individualDeployment = Boolean(squad?.playerOrder?.memberGoals || assignedBuilding);
   const deploymentTurn = squad && (squad.phase === 'deploy' || squad.idleShelter || squad.contactDeployment)
     && (individualDeployment ? !squad.deployed.has(actor) : squad.deployment === actor);
   if (squadControlled && bot.cover && bot.state !== 'cover' && sharedSight && now >= bot.nextFireLaneCheck) {
@@ -1227,7 +1359,7 @@ export function stepCqbBot(actor: Enemy, bots: readonly Enemy[], arena: BotWorld
     nav.cancelDeployment?.();
     bot.squadDeployment = undefined;
   }
-  if (squadControlled && deploymentTurn) {
+  if (!clearing && !orderedEntry && squadControlled && deploymentTurn) {
     const finishDeployment = () => {
       squad!.deployed.add(actor);
       bot.coverBatch = 0;
@@ -1236,8 +1368,14 @@ export function stepCqbBot(actor: Enemy, bots: readonly Enemy[], arena: BotWorld
       bot.deploymentFallback = false;
       bot.nextCoverUpgrade = now + 10 + actor.botId % 4 * .5;
     };
+    const finishWithoutCover = () => {
+      finishDeployment();
+      if (!known || !onRoad || bot.cover || bot.path.length || assignedBuilding || bot.defendedObjective) return;
+      const exit = leaveRoad(actor, known, arena, nav.vehicleRisk);
+      if (exit) { bot.path = [exit]; bot.state = 'evade'; }
+    };
     const retryWithShelterOnly = () => {
-      if (bot.cover || bot.deploymentFallback) { finishDeployment(); return; }
+      if (bot.cover || bot.deploymentFallback) { finishWithoutCover(); return; }
       bot.deploymentFallback = true;
       bot.coverBatch = 0;
       bot.detourCursor = 0;
@@ -1260,14 +1398,14 @@ export function stepCqbBot(actor: Enemy, bots: readonly Enemy[], arena: BotWorld
           bot.nextPlan = now + .25;
           if (++bot.detourCursor >= 3) {
             if (sharedSight) retryWithShelterOnly();
-            else finishDeployment();
+            else finishWithoutCover();
           }
         }
       }
     } else if (bot.cover && (!bot.coverWithoutLane || !sharedSight
       || now < Math.max(bot.holdCoverUntil, bot.nextCoverUpgrade, bot.isLeader && now >= 30 ? squad!.leaderHoldUntil : 0))) {
       finishDeployment();
-    } else if ((squad!.idleShelter || squad!.contactDeployment || gap(actor, squad!.anchor ?? squad!.leader) <= 32)
+    } else if ((squad!.idleShelter || squad!.contactDeployment || gap(actor, squad!.anchor ?? squad!.leader) <= squadDeploymentReach)
       && now >= bot.nextPlan && routes.take(bot)) {
       const direction = known ?? (squad!.threat ? at(squad!.threat, .4) : at(nav.defenseThreat?.(bot.team) ?? squad!.command!.point, 1.3));
       const previousBatch = bot.coverBatch;
@@ -1283,7 +1421,7 @@ export function stepCqbBot(actor: Enemy, bots: readonly Enemy[], arena: BotWorld
         finishDeployment();
       } else if (bot.coverBatch === previousBatch) {
         if (lanes.length) retryWithShelterOnly();
-        else finishDeployment();
+        else finishWithoutCover();
       }
       bot.nextPlan = now + .65;
     }
@@ -1528,7 +1666,7 @@ export function stepCqbBot(actor: Enemy, bots: readonly Enemy[], arena: BotWorld
     bot.state = 'follow';
   }
   const followAdvance = squad?.advanceUnderContact && (bot.isLeader ? !deploymentTurn : gap(actor, squad.leader) > 24);
-  if (squadControlled && !individualDeployment && (!squad!.contactDeployment || followAdvance) && !bot.squadDeployment && !bot.path.length
+  if (!clearing && squadControlled && !individualDeployment && (!squad!.contactDeployment || followAdvance) && !bot.squadDeployment && !bot.path.length
     && (squad!.phase === 'march' && (!squad!.idleShelter || bot.isLeader)
       || !squad!.idleShelter && !squad!.deployed.has(actor) && gap(actor, squad!.anchor ?? squad!.leader) > 30)) {
     if (bot.cover && now >= Math.max(bot.holdCoverUntil, bot.isLeader && now >= 30 ? squad!.leaderHoldUntil : 0)) releaseShelter(bot, now);
@@ -1539,7 +1677,9 @@ export function stepCqbBot(actor: Enemy, bots: readonly Enemy[], arena: BotWorld
     }
   } else bot.squadWaypoint = undefined;
 
-  if (orderedRush) {
+  if (clearing) {
+    destination = buildingSearchStep(actor, squad!, arena, nav, now);
+  } else if (orderedRush) {
     if (bot.cover) releaseShelter(bot, now);
     bot.seekingEmergencyCover = false;
     bot.entry = undefined;
@@ -1551,14 +1691,17 @@ export function stepCqbBot(actor: Enemy, bots: readonly Enemy[], arena: BotWorld
         if (!bot.path.length && now >= actor.walkAt && now >= bot.nextPlan) {
           const order = squad!.playerOrder!;
           const failures = order.failed?.get(actor) ?? 0;
-          const goal = failures % 2 ? squad!.command!.point : memberGoal!;
+          const goal = failures % 2 && squad!.command!.contains ? squad!.command!.point : memberGoal!;
           const direct = gap(actor, goal) <= 28 && arena.botSegment(actor, goal, false, true);
-          const route = direct ? [goal] : nav.rejoinPath?.(goal);
+          const route = direct ? [goal] : nav.rejoinPath?.(goal, true);
           if (route?.length) {
             bot.path = route;
             if (goal !== memberGoal && gap(route.at(-1)!, memberGoal!) <= 8 && arena.botSegment(route.at(-1)!, memberGoal!)) bot.path.push(memberGoal!);
-            squad!.playerOrder?.report?.(true);
-            if (squad!.playerOrder) squad!.playerOrder.report = undefined;
+            const end = bot.path.at(-1)!;
+            const snapped = gap(end, memberGoal!) > 1 || squad!.command!.contains?.(end) === false;
+            if (snapped) order.resolved?.set(actor, end);
+            if (!snapped || actor === squad!.leader) order.report?.(true, snapped ? end : undefined);
+            if (!snapped || actor === squad!.leader) order.report = undefined;
           } else if (route) {
             order.failed?.set(actor, failures + 1);
             bot.nextPlan = now + .6;
@@ -1569,7 +1712,8 @@ export function stepCqbBot(actor: Enemy, bots: readonly Enemy[], arena: BotWorld
       }
     } else if (orderedEntry && squad!.phase !== 'march') {
       if (!bot.path.length && now >= actor.walkAt && now >= bot.nextPlan) {
-        const route = nav.rejoinPath?.(squad!.command!.point);
+        const goal = assignedBuilding ?? squad!.command!.point;
+        const route = arena.botSegment(actor, goal, false, true) ? [goal] : nav.rejoinPath?.(goal);
         if (route?.length) bot.path = route;
         else if (route) bot.nextPlan = now + .5;
       }
@@ -1601,7 +1745,7 @@ export function stepCqbBot(actor: Enemy, bots: readonly Enemy[], arena: BotWorld
   }
   bot.closeEngagement = Boolean(closeAim);
   const movingTarget = destination && visibleTarget && (seesSquadTarget || gap(actor, visibleTarget) <= cityEngagementRange)
-    && !bot.entry && (orderedRush || !actor.recovering && (bot.seekingEmergencyCover || bot.suppressedUntil <= now && (!underFire || bot.state === 'cover')))
+    && !bot.entry && (orderedRush || clearing || !actor.recovering && (bot.seekingEmergencyCover || bot.suppressedUntil <= now && (!underFire || bot.state === 'cover')))
     ? visibleTarget : undefined;
   const exposedContact = nav.objective && !defending && !roadExposed && !movingTarget && visibleTarget && nearbyEnemy && !underFire
     && !actor.recovering && !bot.entry && (!bot.cover || bot.state === 'cover') ? visibleTarget : undefined;
@@ -1613,7 +1757,7 @@ export function stepCqbBot(actor: Enemy, bots: readonly Enemy[], arena: BotWorld
     bot.nextOpenFire = now + (clear ? 3.2 : .35);
     if (clear) bot.openFireUntil = now + .75;
   }
-  const openFire = Boolean(!orderedRush && !bot.seekingEmergencyCover && exposedContact && now < bot.openFireUntil);
+  const openFire = Boolean(!clearing && !orderedRush && !bot.seekingEmergencyCover && exposedContact && now < bot.openFireUntil);
   if (openFire) destination = undefined;
   if (bot.escapePoint && gap(actor, bot.escapePoint) < .12) {
     bot.escapePoint = undefined;
@@ -1642,8 +1786,9 @@ export function stepCqbBot(actor: Enemy, bots: readonly Enemy[], arena: BotWorld
   const coverRun = bot.state === 'cover';
   const marchGoal = bot.path.at(-1) ?? (squad?.phase === 'march' ? squad.command?.point : bot.squadWaypoint);
   const longMarch = Boolean(marchGoal && gap(actor, marchGoal) > 18)
+    || Boolean(arena.map === 'encounter' && squad?.phase === 'march' && squad.command && gap(actor, squad.command.point) > 18)
     || Boolean(destination && gap(actor, destination) > 18);
-  const running = Boolean(destination && (longMarch || orderedRush || coverRun || bot.state === 'flank' || bot.state === 'advance' || bot.state === 'evade'));
+  const running = Boolean(destination && (longMarch || orderedRush || clearing || coverRun || bot.state === 'flank' || bot.state === 'advance' || bot.state === 'evade'));
   if (destination && coverRun && bot.cover && !bot.entryUsed && bot.path.length === 1 && gap(actor, bot.cover.hide) < 3.05
     && gap(actor, bot.cover.hide) > .65 && Math.abs(actor.y - bot.cover.hide.y) < .18
     && arena.botSegment(actor, bot.cover.hide)) {
@@ -1700,12 +1845,12 @@ export function stepCqbBot(actor: Enemy, bots: readonly Enemy[], arena: BotWorld
         bot.movementProgress = { goal: destination, best: span, since: now };
       }
       const stalled = span > .23 && now - bot.movementProgress!.since >= 1.05;
-      const basePace = formationMove ? bot.isLeader || !squad ? controls.jog
-        : MathUtils.lerp(controls.jog * .55, controls.sprint, MathUtils.clamp((gap(actor, columnPredecessor(actor, squad)) - 1) / 14, 0, 1))
-        : bot.state === 'hide' ? 2.1
+      const basePace = bot.state === 'hide' ? 2.1
         : bot.state === 'approach' ? controls.walk : controls.jog;
       const crouched = bot.crouch > .5 || bot.seated > .5;
-      const pace = running ? controls.sprint : basePace * (crouched ? movementPace.kneeling : movementPace.standing);
+      const wantedPace = running ? controls.sprint : basePace * (crouched ? movementPace.kneeling : movementPace.standing);
+      const pace = formationMove && !bot.isLeader && squad && squad.phase === 'march'
+        ? Math.min(wantedPace, Math.max(.65, span * 3.2)) : wantedPace;
       const fraction = Math.min(1, pace * .05 / Math.max(.001, span));
       const next = at(actor, 0).lerp(destination, fraction);
       const terrainStep = arena.map !== 'cqb' && Math.abs(actor.y - arena.botGround(actor.x, actor.z)) < .18
@@ -1747,17 +1892,26 @@ export function stepCqbBot(actor: Enemy, bots: readonly Enemy[], arena: BotWorld
         if (actor.moving) actor.yaw = Math.atan2(-dx, -dz);
         if (direct && bot.path[0] === destination && fraction === 1) bot.path.shift();
         bot.blocked = direct ? 0 : bot.blocked + .05;
+        if (advancing) bot.obstructionRecovery = undefined;
       } else if (!spacing && !following
         && ((bot.blocked += .05) >= .60 || stalled) && now >= bot.recoverRouteAt
         && routes.take(bot, stalled ? 'stalled' : 'blocked')) {
         bot.recoveries++;
-        bot.recoverRouteAt = now + 1.35;
+        bot.recoverRouteAt = now + .45;
         bot.movementProgress = undefined;
-        const goal = bot.path.at(-1);
-        const reroute = goal ? nav.path(actor, goal, blocking) : [];
+        const goal = bot.path.at(-1) ?? destination;
+        const blockedLeg = !clear && !destination.doorway && !destination.stair && gap(actor, destination) > .9
+          ? at(actor, 0).lerp(destination, .8 / gap(actor, destination)) : undefined;
+        const previousRecovery = bot.obstructionRecovery;
+        const recovery = previousRecovery && gap(goal, previousRecovery.goal) < .5 ? previousRecovery
+          : { goal, avoid: blocking ?? blockedLeg, until: now + 2.4 };
+        bot.obstructionRecovery = recovery;
+        const reroute = nav.path(actor, recovery.goal, recovery.avoid);
         if (reroute.length && (!defending || nav.atObjective && staysInside(actor, reroute, nav.atObjective))) {
           bot.path = reroute;
-        } else {
+          bot.obstructionRecovery = undefined;
+        } else if (now >= recovery.until) {
+          bot.obstructionRecovery = undefined;
           bot.escapePoint = escapeWaypoint(actor, destination, arena, contains, [], nav.vehicleRisk);
           if (formationMove && bot.isLeader && squad) {
             const previous = bot.failedSquadLeg;
@@ -1791,7 +1945,7 @@ export function stepCqbBot(actor: Enemy, bots: readonly Enemy[], arena: BotWorld
         actor.gait += traveled * Math.PI / gaitStep.walk;
       }
     }
-    if (!destination) { bot.movementProgress = undefined; bot.squadObstructionAt = undefined; }
+    if (!destination) { bot.movementProgress = undefined; bot.squadObstructionAt = undefined; bot.obstructionRecovery = undefined; }
     Object.assign(actor.next, { x: actor.x, y: actor.y, z: actor.z, yaw: actor.yaw,
       gait: actor.gait, stride: Number(actor.moving) });
   }
@@ -1814,7 +1968,7 @@ export function stepCqbBot(actor: Enemy, bots: readonly Enemy[], arena: BotWorld
   const directFireAt = closeAim || runningAim || stationaryAim || switchFromSuppression;
   const lastKnown = bot.sighting && now - bot.sighting.seenAt <= 8 ? bot.sighting.point : undefined;
   const marchingFire = squad?.checkpointMission && squad.phase === 'march' && destination && actor.moving;
-  const suppressAt = !directFireAt && !actor.seesPlayer && lastKnown && bot.observed !== 'vehicle'
+  const suppressAt = !clearing && !directFireAt && !actor.seesPlayer && lastKnown && bot.observed !== 'vehicle'
     && freeToFire && !actor.recovering && !running && !bot.entry
     && (atPeek || !bot.cover && (!destination || marchingFire)) && gap(actor, lastKnown) <= cqbEngagement.range ? lastKnown : undefined;
   const fireAt = directFireAt || suppressAt;

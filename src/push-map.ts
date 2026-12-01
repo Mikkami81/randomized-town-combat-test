@@ -1,10 +1,11 @@
 import type { Block } from './arena';
 import type { BuildingAsset, BuildingInstance, FurnitureInstance } from './building-assets';
-import { buildingCatalogue, cityFrontageBuilding, createBuilding, fitBuilding, furnitureSizes } from './building-assets';
+import { buildingCatalogue, cityFrontageBuilding, createBuilding, fitBuilding, furnitureBlock } from './building-assets';
 import type { CityCheckpoint, CitySite, Material, UrbanLayout } from './cqb';
 import { citySeed } from './city-terrain';
 import { seededRandom } from './terrain';
 import { cityRoadWidths, nearestRoadPoint, roadDistance, roadOverlapsRect, roadPoint, type Road } from './roads';
+import { urbanLotPitch, urbanRoadSetback } from './urban-spacing';
 import { pushDistrictBounds, pushRules } from './push';
 import { dressPushStreets } from './push-streets';
 import { streetFootprint } from './street-layout';
@@ -102,17 +103,26 @@ function planBuildings(layout: UrbanLayout, index: number) {
   const plans: { asset: BuildingAsset; cells: { x: number; z: number; ix: number; iz: number }[];
     lot: { x: number; z: number; ix: number; iz: number }[]; seed: string; mainZ: number }[] = [];
   const { minX: start, maxX, minZ, maxZ } = pushDistrictBounds(index);
-  for (let x = start + 24; x < maxX - 20; x += 34) for (let z = minZ + 22; z < maxZ - 17; z += 25) {
+  const columns = Math.floor((maxX - start + .01) / urbanLotPitch.x);
+  const rows = Math.floor((maxZ - minZ) / urbanLotPitch.z);
+  const rowPitch = (maxZ - minZ) / rows;
+  const spawns = [...layout.push!.entries, ...layout.push!.enemySpawns.flat()];
+  const screens = layout.solids.filter(p => p.height === 3.3);
+  const trunks = layout.roads.filter(r => r.main);
+  const buildable = (cell: { x: number; z: number }) =>
+    !layout.roads.some(r => roadOverlapsRect(r, { ...cell, w: 10, d: 10 }, urbanRoadSetback))
+    && !layout.plazas.some(p => Math.abs(p.x - cell.x) < p.w / 2 + 5.8 && Math.abs(p.z - cell.z) < p.d / 2 + 5.8)
+    && !screens.some(p => Math.abs(p.x - cell.x) < p.width / 2 + 6 && Math.abs(p.z - cell.z) < p.depth / 2 + 6)
+    && !spawns.some(p => Math.abs(p.x - cell.x) < 12 && Math.abs(p.z - cell.z) < 12);
+  for (let column = 0; column < columns; column++) for (let row = 0; row < rows; row++) {
+    const x = start + (column + .5) * urbanLotPitch.x, z = minZ + (row + .5) * rowPitch;
     const cells: { x: number; z: number; ix: number; iz: number }[] = [];
     for (let iz = 0; iz < 2; iz++) for (let ix = 0; ix < 3; ix++) {
       const cell = { x: x + (ix - 1) * 10, z: z + (iz - .5) * 10, ix, iz };
-      if (layout.roads.some(r => roadOverlapsRect(r, { ...cell, w: 10, d: 10 }, r.main ? 2.1 : .8))
-        || layout.plazas.some(p => Math.abs(p.x - cell.x) < p.w / 2 + 5.8 && Math.abs(p.z - cell.z) < p.d / 2 + 5.8)
-        || layout.solids.some(p => p.height === 3.3 && Math.abs(p.x - cell.x) < p.width / 2 + 6 && Math.abs(p.z - cell.z) < p.depth / 2 + 6)
-        || [...layout.push!.entries, ...layout.push!.enemySpawns.flat()].some(p => Math.hypot(p.x - cell.x, p.z - cell.z) < 21)) continue;
+      if (!buildable(cell)) continue;
       cells.push(cell);
     }
-    const lot = cells.slice(), near = nearestRoadPoint(layout.roads.filter(r => r.main), x, z);
+    const lot = cells.slice(), near = nearestRoadPoint(trunks, x, z);
     const theme = Math.abs(z - near.z) < 40 ? 'market' : (['courtyard', 'residential', 'selfbuilt'] as const)[
       (citySeed(`${layout.seed}|${index}|${Math.floor((x - start) / 90)}|${z > near.z}`) >>> 0) % 3];
     while (cells.length) {
@@ -120,7 +130,9 @@ function planBuildings(layout: UrbanLayout, index: number) {
       const special = Math.hypot(x - layout.checkpoints![index].x, z - layout.checkpoints![index].z) < 75 && random() < .2;
       const choices = buildingCatalogue.filter(a => special ? !['home', 'shop'].includes(a.use) : a.theme === theme && ['home', 'shop'].includes(a.use))
         .flatMap(asset => [false, true].flatMap(rotate => { const match = fitBuilding(cells, asset, anchor, rotate); return match ? [{ asset, cells: match }] : []; }));
-      let selected = choices[Math.floor(random() * choices.length)] ?? { asset: buildingCatalogue.find(a => a.theme === theme && a.footprint.length === 1)!, cells: [anchor] };
+      const largest = Math.max(0, ...choices.map(choice => choice.cells.length));
+      const dense = choices.filter(choice => choice.cells.length === largest);
+      let selected = dense[Math.floor(random() * dense.length)] ?? { asset: buildingCatalogue.find(a => a.theme === theme && a.footprint.length === 1)!, cells: [anchor] };
       const frontage = layout.roads.some(r => r.main && roadDistance(r, anchor.x, anchor.z) < 18);
       if (frontage && !special) selected = { ...selected, asset: cityFrontageBuilding(selected.asset, theme, random) };
       plans.push({ ...selected, lot, seed: `${layout.seed}|push|${index}|${x}:${z}|${anchor.ix}:${anchor.iz}`, mainZ: near.z });
@@ -129,6 +141,19 @@ function planBuildings(layout: UrbanLayout, index: number) {
         if (selected.cells.some(cell => Math.abs(cell.ix - cells[i].ix) <= 1 && Math.abs(cell.iz - cells[i].iz) <= 1)) cells.splice(i, 1);
       }
     }
+  }
+  // Fill broad leftover pockets between lots while leaving a pedestrian gap on each side.
+  const occupied = plans.flatMap(plan => plan.cells);
+  const infill = buildingCatalogue.filter(a => a.footprint.length === 1 && ['home', 'shop'].includes(a.use));
+  for (let z = minZ + 9; z < maxZ - 8; z += 6) for (let x = start + 9; x < maxX - 8; x += 6) {
+    const cell = { x, z, ix: 0, iz: 0 };
+    if (occupied.some(other => Math.abs(other.x - x) < 13 && Math.abs(other.z - z) < 13) || !buildable(cell)) continue;
+    const near = nearestRoadPoint(trunks, x, z);
+    const theme = Math.hypot(x - near.x, z - near.z) < 31 ? 'market' : 'selfbuilt';
+    const options = infill.filter(asset => asset.theme === theme);
+    plans.push({ asset: options[Math.floor(random() * options.length)], cells: [cell], lot: [cell],
+      seed: `${layout.seed}|push|${index}|infill|${x}:${z}`, mainZ: near.z });
+    occupied.push(cell);
   }
   return plans;
 }
@@ -141,9 +166,7 @@ export function generatePushChunk(layout: UrbanLayout, index: number): UrbanLayo
   for (const plan of planBuildings(layout, index)) createBuilding(plan.asset, plan.cells, 0, plan.mainZ, plan.seed,
     patch as unknown as Parameters<typeof createBuilding>[5], plan.lot);
   patch.blocks.push(...patch.solids.filter(s => !s.visualOnly));
-  for (const p of interiors) if (p.kind !== 'rug' && p.kind !== 'ceilingLamp') patch.blocks.push({ x: p.x, z: p.z,
-    y: p.y + furnitureSizes[p.kind][2] / 2, base: p.y, height: furnitureSizes[p.kind][2], width: p.w, depth: p.d,
-    kind: 'structure', furnitureCover: furnitureSizes[p.kind][2] >= .65, walkLevel: p.y - .015 });
+  patch.blocks.push(...interiors.flatMap(prop => furnitureBlock(prop) ?? []));
   const { minX: start, maxX, minZ, maxZ } = pushDistrictBounds(index);
   const props: NonNullable<UrbanLayout['streetProps']>[number][] = [];
   const random = seededRandom(citySeed(`${layout.seed}|push-props|${index}`));

@@ -23,7 +23,7 @@ export async function startBattlefieldAuthority(map: MapId, seed: string, settin
   let squadStatus: SquadStatus[] | undefined;
   let pending: BattlefieldAuthorityFrame | undefined;
   let failure: Error | undefined;
-  let latest: { tick: number; lastInput: number; newTime: number; backlog: number; cpuMs: number } | undefined;
+  let latest: Pick<BattlefieldAuthorityFrame, 'tick' | 'lastInput' | 'newTime' | 'backlog' | 'cpuMs' | 'groundBotHz' | 'groundBotSteps'> | undefined;
   const events: AuthorityEvent[] = [];
   const failedEffects = new Set<AuthorityEvent['effect']['kind']>();
   let rejectInit: ((error: Error) => void) | undefined;
@@ -132,8 +132,8 @@ export async function startBattlefieldAuthority(map: MapId, seed: string, settin
       pending = undefined;
       try {
         apply(frame);
-        const { tick, lastInput, newTime, backlog, cpuMs } = frame;
-        latest = { tick, lastInput, newTime, backlog, cpuMs };
+        const { tick, lastInput, newTime, backlog, cpuMs, groundBotHz, groundBotSteps } = frame;
+        latest = { tick, lastInput, newTime, backlog, cpuMs, groundBotHz, groundBotSteps };
       } catch (error) {
         fail(`画面同步失败（快照 ${frame.tick}）`, error);
         return;

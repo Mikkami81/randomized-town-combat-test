@@ -20,6 +20,12 @@
 
 启动器目前未签名，Windows Smart App Control 等安全功能可能阻止运行。如果遇到拦截，可以使用上方的在线试玩链接。
 
+## 制作与设计说明
+
+[下载制作思路与项目说明](https://github.com/Mikkami81/randomized-town-combat-test/raw/refs/heads/main/downloads/Project-Design-Notes.zip)
+
+压缩包包含游戏设计、BOT 设计、建筑资产规范、PUSH 模式设计、当前项目状态和代码交接说明。
+
 ## 从源码构建
 
 安装 Node.js 和 pnpm 后，在项目根目录执行 `pnpm install`，再执行 `pnpm build`。构建产物位于 `dist`；Windows 启动器构建脚本为 `launcher/Build-Windows.ps1`。

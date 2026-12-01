@@ -3,7 +3,7 @@ import { controls } from './config';
 import type { Arena } from './arena';
 import type { Player } from './player';
 import { vehicleSpecs, type VehicleKind } from './vehicle-spec';
-import { nearestRoadPoint } from './roads';
+import { nearestRoadPoint, roadDistance, roadPoint } from './roads';
 import { cityVehicleYaw, startingVehicle } from './mode-equipment';
 import type { Xm30Motion } from './shared-xm30';
 
@@ -43,6 +43,8 @@ export class Transport {
   speed = 0;
   gear = 0;
   occupied = false;
+  commandControl = false;
+  get manuallyDriven() { return this.occupied && !this.commandControl; }
   hp: number;
   readonly maxHp: number;
   get destroyed() { return this.hp <= 0; }
@@ -62,7 +64,7 @@ export class Transport {
 
   ground(x: number, z: number) { return this.arena.botGround(x, z); }
   get reversing() { return this.speed < 0; }
-  get gunnerLocked() { return this.kind !== 'xm30' || (!this.manualOnly && this.arena.map !== 'cqb'); }
+  get gunnerLocked() { return this.kind !== 'xm30'; }
   private get gears() { return this.kind === 'xm30' ? xmGears : gears; }
   get maxSpeed() { return this.gears[this.gears.length - 1]; }
   get brakingRate() { return brakeDeceleration; }
@@ -107,6 +109,7 @@ export class Transport {
   }
 
   toggle(player: Player) {
+    this.commandControl = false;
     if (!this.occupied) {
       if (!this.nearby(player) || player.vaulting || player.divePose > 0 || player.slidePose > 0) return;
       this.occupied = true;
@@ -123,7 +126,6 @@ export class Transport {
     player.clearInput();
     this.gunnery = false;
     const from = { x: this.x, y: this.ground(this.x, this.z) + 1.2, z: this.z };
-    const size = this.arena.layout.size;
     const offsets = [Math.PI / 2, -Math.PI / 2, Math.PI, 0, Math.PI / 4, -Math.PI / 4, 3 * Math.PI / 4, -3 * Math.PI / 4];
     for (const distance of [3.4, 5.2, 7.5, 10, 13, 17]) {
       for (const angle of offsets) {
@@ -131,7 +133,7 @@ export class Transport {
         if (Math.abs(this.speed) > .09 && Math.cos(angle) * Math.sign(this.speed) > .35) continue;
         const x = this.x - Math.sin(this.yaw + angle) * distance;
         const z = this.z - Math.cos(this.yaw + angle) * distance;
-        if (Math.abs(x) >= size.length / 2 - .55 || Math.abs(z) >= size.width / 2 - .55) continue;
+        if (!this.arena.withinBounds(x, z, .55)) continue;
         const y = this.ground(x, z);
         const grade = Math.hypot(this.ground(x + 2, z) - this.ground(x - 2, z),
           this.ground(x, z + 2) - this.ground(x, z - 2)) / 4;
@@ -197,6 +199,19 @@ export class Transport {
       return;
     }
     this.move(this.speed * dt, this.steeredYaw(steer, this.speed, dt));
+  }
+
+  driveAligned(turn: number, reverse: boolean, dt: number, limit: number, rolling = false) {
+    const tolerance = .025;
+    if ((!rolling && Math.abs(turn) > tolerance) || (reverse ? this.speed > 0 : this.speed < 0)) {
+      const steer = this.speed === 0 ? MathUtils.clamp(turn / (.72 * dt), -1, 1) : 0;
+      this.drive(false, false, steer, dt, 0);
+      return false;
+    }
+    const rate = Math.abs(this.speed) < .15 ? .72 : 1.06 / (1 + Math.abs(this.speed) * .024);
+    const steer = rolling ? MathUtils.clamp(turn / (rate * dt), -1, 1) * (reverse ? -1 : 1) : 0;
+    this.drive(limit > .15 && !reverse, limit > .15 && reverse, steer, dt, limit > .15 ? limit : 0);
+    return true;
   }
 
   private steeredYaw(steer: number, speed: number, dt: number) {
@@ -288,6 +303,20 @@ export class Fleet {
 
   spawnNearPlayer(kind: VehicleKind) {
     const { x, z } = this.arena.spawn;
+    if (this.arena.layout.plannedGround && kind === 'xm30') {
+      const roads = this.arena.layout.roads.filter(road => road.main && roadDistance(road, x, z) < 40)
+        .sort((a, b) => roadDistance(a, x, z) - roadDistance(b, x, z));
+      for (const road of roads) {
+        const yaw = (road.angle ?? 0) + cityVehicleYaw;
+        for (const offset of [0, 9, -9, 18, -18]) {
+          if (Math.abs(offset) > road.w / 2 - 4) continue;
+          const point = roadPoint(road, offset);
+          if (Math.hypot(point.x - x, point.z - z) < 7 || !this.arena.canPlaceVehicle(point.x, point.z, yaw, kind)) continue;
+          return this.add(kind, point.x, point.z, yaw);
+        }
+      }
+      return this.spawnAround(kind, x, z);
+    }
     if (this.arena.layout.push && kind === 'xm30') {
       const point = nearestRoadPoint(this.arena.layout.roads.filter(r => r.main), x + 8, z);
       for (const offset of [0, -8, 8, -16, 16]) {

@@ -1,6 +1,6 @@
 import { BoxGeometry, CylinderGeometry, Group, InstancedMesh, LatheGeometry, Matrix4, Mesh,
   MeshBasicMaterial, MeshLambertMaterial, RingGeometry, Vector2, Vector3, type BufferGeometry } from 'three';
-import { mortarShellPosition, type DefenseMortar, type MortarShell } from './defense-mortar';
+import { mortarShellPosition, type Mortar, type MortarShell } from './mortar';
 
 export class MortarVisuals {
   readonly root = new Group();
@@ -69,7 +69,7 @@ export class MortarVisuals {
     this.root.add(this.shells);
   }
 
-  update(mortars: readonly DefenseMortar[], shells: readonly MortarShell[], time: number) {
+  update(mortars: readonly Mortar[], shells: readonly MortarShell[], time: number) {
     for (const [i, mortar] of mortars.entries()) {
       this.tubes[i].rotation.set(Math.PI / 2 - mortar.pitch, mortar.yaw, 0, 'YXZ');
       this.supports[i].rotation.y = mortar.yaw;

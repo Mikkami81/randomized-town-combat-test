@@ -82,7 +82,7 @@ export class Player {
   }
 
   get canFire() {
-    return this.canAim && (!this.aimsOverCover || this.aimPose >= 0.76)
+    return !this.vaultPath && !this.quickMove && (!this.cover.attached || this.canAim && (!this.aimsOverCover || this.aimPose >= 0.76))
       && !(this.stance === 'prone' && this.moving);
   }
 

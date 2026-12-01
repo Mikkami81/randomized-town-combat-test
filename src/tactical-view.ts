@@ -19,6 +19,12 @@ export class TacticalView {
   readonly pose = { position: new Vector3(), yaw: 0, pitch: -pitch, fov: 50 };
   private readonly focus = new Vector3();
   get observationPoint() { return this.free ? this.pose.position : this.focus; }
+  groundObservation(arena: Arena) {
+    const { position, yaw, pitch } = this.pose;
+    const direction = new Vector3(-Math.sin(yaw) * Math.cos(pitch), Math.sin(pitch), -Math.cos(yaw) * Math.cos(pitch));
+    const distance = arena.shotDistance(position, direction, 1800, undefined, true);
+    return distance === null ? this.observationPoint : new Vector3().copy(position).addScaledVector(direction, distance);
+  }
   private height = 35;
   private desiredHeight = 35;
   private readonly held = new Set<string>();
@@ -102,6 +108,7 @@ export class TacticalView {
   }
   private marker?: { point: TacticalPoint; until: number };
   private request = 0;
+  private requestedPoint?: TacticalPoint;
   private feedbackUntil = 0;
   private interactionEnabled = true;
   private selfEnabled = true;
@@ -193,15 +200,16 @@ export class TacticalView {
       if (!x && !z) return;
       const { position, yaw, pitch: tilt } = this.pose;
       const c = Math.cos(yaw), s = Math.sin(yaw), flat = Math.cos(tilt);
-      const altitude = position.y - arena.ground(position.x, position.z);
+      const ground = arena.ground(position.x, position.z);
+      const altitude = position.y - ground;
       const step = MathUtils.clamp(altitude * .7 + 7, 7, 100) * dt / Math.max(1, Math.hypot(x, z));
       const dx = (c * x + s * z * flat) * step, dz = (-s * x + c * z * flat) * step;
       const dy = -z * Math.sin(tilt) * step;
-      const { length, width } = arena.layout.size;
+      const { minX, maxX, minZ, maxZ } = arena.playBounds;
       const travel = this.travel.set(
-        MathUtils.clamp(position.x + dx, -length / 2 + .3, length / 2 - .3) - position.x,
-        Math.min(position.y + dy, 250) - position.y,
-        MathUtils.clamp(position.z + dz, -width / 2 + .3, width / 2 - .3) - position.z);
+        MathUtils.clamp(position.x + dx, minX + .3, maxX - .3) - position.x,
+        Math.min(position.y + dy, Math.max(250, ground + 200)) - position.y,
+        MathUtils.clamp(position.z + dz, minZ + .3, maxZ - .3) - position.z);
       if (travel.lengthSq() > 0) {
         const fraction = arena.roamingCameraFraction(position, travel);
         position.addScaledVector(travel, fraction);
@@ -232,16 +240,16 @@ export class TacticalView {
     const speed = high === low ? fast : MathUtils.lerp(slow, fast, (this.height - low) / (high - low));
     const c = Math.cos(this.pose.yaw), s = Math.sin(this.pose.yaw);
     const step = speed * dt / Math.max(1, Math.hypot(x, z));
-    const { length, width } = arena.layout.size;
+    const { minX, maxX, minZ, maxZ } = arena.playBounds;
     const { position } = this.pose;
     if (x || z) {
-      position.x = MathUtils.clamp(position.x + (c * x + s * z) * step, -length / 2 + .3, length / 2 - .3);
-      position.z = MathUtils.clamp(position.z + (-s * x + c * z) * step, -width / 2 + .3, width / 2 - .3);
+      position.x = MathUtils.clamp(position.x + (c * x + s * z) * step, minX + .3, maxX - .3);
+      position.z = MathUtils.clamp(position.z + (-s * x + c * z) * step, minZ + .3, maxZ - .3);
     }
     position.y += this.height - previousHeight;
     const span = Math.max(0, position.y - arena.ground(position.x, position.z)) / Math.tan(pitch);
-    this.focus.x = MathUtils.clamp(position.x - s * span, -length / 2, length / 2);
-    this.focus.z = MathUtils.clamp(position.z - c * span, -width / 2, width / 2);
+    this.focus.x = MathUtils.clamp(position.x - s * span, minX, maxX);
+    this.focus.z = MathUtils.clamp(position.z - c * span, minZ, maxZ);
     this.focus.y = arena.ground(this.focus.x, this.focus.z);
   }
 
@@ -278,7 +286,6 @@ export class TacticalView {
     const building = kind !== 'vehicle' && arena.layout.buildings.find(b =>
       Math.abs(this.projected.x - b.x) <= b.w / 2 + .3 && Math.abs(this.projected.z - b.z) <= b.d / 2 + .3
       && this.projected.y >= (b.floors?.[0] ?? arena.ground(b.x, b.z) + 3) - 3.5);
-    if (!building && hit.normal.y < .5) { this.message('请选择可通行的地面'); return; }
     if (building) {
       const cells = arena.layout.sites?.find(site => site.cells.some(cell => cell.x === building.x && cell.z === building.z))?.cells;
       this.highlighted = { cells: cells ?? [building], y: arena.surfaceHeight(building.x, building.z, 220) + .1,
@@ -286,12 +293,14 @@ export class TacticalView {
     }
     this.marker = undefined;
     this.message('正在规划路线…');
-    this.send({ kind, id: Number(id) }, { x: this.projected.x, y: this.projected.y, z: this.projected.z }, ++this.request, Boolean(building));
+    this.requestedPoint = { x: this.projected.x, y: this.projected.y, z: this.projected.z };
+    this.send({ kind, id: Number(id) }, this.requestedPoint, ++this.request, Boolean(building));
   }
 
   result(request: number, point?: TacticalPoint) {
     if (!this.active || request !== this.request) return;
-    this.message(point ? '已下达移动命令' : '无法到达该位置');
+    const adjusted = point && this.requestedPoint && Math.hypot(point.x - this.requestedPoint.x, point.z - this.requestedPoint.z) > .8;
+    this.message(point ? adjusted ? '已改为前往附近可达位置' : '已下达移动命令' : '无法到达该位置');
     if (point) this.marker = { point, until: performance.now() + 1600 };
   }
 

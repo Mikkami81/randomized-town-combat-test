@@ -24,6 +24,18 @@ kbd:first-child { margin-left: 0; }
 #reticle i:nth-child(4) { top: var(--gap, 4px); }
 #cover-state { position: absolute; bottom: 73px; left: 50%; transform: translateX(-50%); padding: 5px 9px; color: #b0f4dd; background: #0c1518ed; border-radius: 4px; font-size: 12px; pointer-events: none; }
 #life-status { position: absolute; bottom: 110px; left: 50%; transform: translateX(-50%); color: white; text-shadow: 0 1px 3px black, 0 0 5px black; font-size: 14px; pointer-events: none; }
+#flight-status { position: absolute; bottom: 30px; left: 50%; transform: translateX(-50%); color: white; padding: 7px 11px; background: #0c1518e8; border-radius: 5px; text-align: center; white-space: pre-line; font-size: 13px; pointer-events: none; }
+#flight-aim, #flight-nose { position: absolute; width: 22px; height: 22px; pointer-events: none; transform: translate(-50%, -50%); }
+#flight-aim svg { display: block; width: 100%; height: 100%; fill: none; stroke: white; stroke-width: 1.8; stroke-dasharray: 3 2; filter: drop-shadow(0 0 1px #132026); }
+#flight-nose::before, #flight-nose::after, #flight-nose i::before, #flight-nose i::after { content: ""; position: absolute; left: 50%; top: 50%; width: 20px; height: 2px; background: #a7efb7; box-shadow: 0 0 2px #132026; transform: translate(-50%, -50%); }
+#flight-nose::after { transform: translate(-50%, -50%) rotate(90deg); }
+#flight-nose i::before, #flight-nose i::after { width: 12px; height: 1px; transform: translate(-50%, -50%) rotate(45deg); }
+#flight-nose i::after { transform: translate(-50%, -50%) rotate(-45deg); }
+#vehicle-bore { position: absolute; pointer-events: none; width: 16px; height: 16px; border: 2px solid #e5ffb4; border-radius: 50%; transform: translate(-50%, -50%); box-shadow: 0 0 3px #182214; }
+html:not(.battlefield-active) #vehicle-bore { display: none; }
+html:not(.battlefield-active) #flight-status,
+.battlefield-flight :is(.combat, #scope, #reticle, #life-status, #repair-status, #hit, #damage) { display: none; }
+.battlefield-flight #checkpoint-marker { font-size: 14px; white-space: nowrap; z-index: 2; }
 #repair-status { position: absolute; top: 57%; left: 50%; transform: translateX(-50%); color: white; text-shadow: 0 1px 3px black, 0 0 5px black; pointer-events: none; }
 html:not(.battlefield-active) #repair-status { display: none; }
 html:not(.battlefield-active) #life-status { display: none; }
@@ -164,9 +176,10 @@ html:not(.battlefield-active) #damage { display: none; }
 .map-page { width: min(850px, 100%); }
 .map-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(155px, 1fr)); gap: 12px; }
 #overlay .map-card {
-  min-height: clamp(88px, 20vh, 172px); display: flex; align-items: end; text-align: left;
+  min-height: clamp(88px, 20vh, 172px); display: flex; flex-direction: column; align-items: flex-start; justify-content: end; gap: 7px; text-align: left;
   padding: 14px; background: linear-gradient(0deg, #202d25, #384b3c);
 }
+.map-description { font-size: .85rem; line-height: 1.45; color: #c7d3c4; }
 #overlay .map-card[data-map="desert"] { background: linear-gradient(0deg, #392e22, #675436); }
 #overlay .map-card[data-map="cqb"] { background: linear-gradient(0deg, #342e26, #535045); }
 #overlay .map-card[aria-pressed="true"] { box-shadow: inset 0 0 0 2px #c5dbab; border-color: #c5dbab; }
@@ -263,3 +276,5 @@ html:not(.battlefield-active) #damage { display: none; }
 .tactical-badge.hostile .tactical-symbol { background-color: #ff7770; border-radius: 2px; }
 .tactical-badge.hostile .tactical-members i { border-color: #ff9c96; background: #40151b; }
 .tactical-badge.hostile .tactical-members i.alive { background: #ff9c96; }
+
+#overlay .map-page .test-maps-link { display: block; margin: 14px auto 0; padding: 5px 12px; font-size: .85rem; }

@@ -22,7 +22,7 @@ export class PushGuardFleet {
     this.nextSpawnAt = 0;
   }
 
-  step(arena: Arena, fleet: Fleet, combat: RangeCombat, dt: number, report: Parameters<Xm30Crew['stepGuns']>[3]) {
+  step(arena: Arena, fleet: Fleet, combat: RangeCombat, dt: number, report: Parameters<Xm30Crew['stepGuns']>[3], held = false) {
     const round = combat.pushRound;
     if (!round) return;
 
@@ -64,7 +64,7 @@ export class PushGuardFleet {
         && !combat.remotePlayers.some(peer => Math.hypot(vehicle.x - peer.x, vehicle.z - peer.z) <= 550)
         && !combat.grenadeDanger({ x: vehicle.x, y: vehicle.ground(vehicle.x, vehicle.z), z: vehicle.z }, 4)) continue;
       guard.stepDriver(combat, dt);
-      guard.stepGuns(combat, dt, false, report);
+      guard.stepGuns(combat, dt, held, report);
     }
   }
 }

@@ -1,6 +1,12 @@
 export const room = { length: 4000, width: 4000 } as const;
-export const mapNames = { cqb: '测试地图-沙城CQB', random: '随机沙城检查点', push: '推进与固守 · 随机沙城', defense: '丧尸防守 · 灯塔' } as const;
+export const mapNames = { cqb: '沙城CQB', random: '据点攻陷', push: '沿街推进', cityplan: '河畔飞机测试', elimination: '城区清剿', encounter: '遭遇战' } as const;
+export const townBattlePrefix = 'town:';
+export const townBattleSize = { city: 500, map: 2500 } as const;
+export const townApproachSpacing = 108;
+export const townApproachLanes = [-2, -1, 0, 1, 2].map(lane => lane * townApproachSpacing);
 export type MapId = keyof typeof mapNames;
+export const plannedCityPrefix = 'plan:';
+export const fixedRegionSeed = 'fixed-region';
 export const shadowSizes = { off: 0, low: 1024, high: 2048 } as const;
 export const antialiasModes = ['off', 'fxaa', 'msaa2', 'msaa4', 'temporal'] as const;
 export const characterLodDistances = [100, 150, 200, 300] as const;
@@ -37,15 +43,19 @@ export const weapon = {
   trailLength: 9,
 };
 
-export const weaponOrder = ['gsh18', 'akm', 'm4a1', 'rpg7', 'mk17', 'm250', 'm67', 'repair', 'bandage', 'grapple'] as const;
+export const weaponOrder = ['gsh18', 'akm', 'm4a1', 'rpg7', 'mk17', 'm250', 'm67', 'repair', 'bandage', 'grapple', 'designator'] as const;
 export type WeaponId = (typeof weaponOrder)[number];
 export const opticWeapons = ['akm', 'm4a1', 'mk17', 'm250'] as const;
-export const slotWeapons: readonly (readonly WeaponId[])[] = [opticWeapons, ['gsh18'], ['rpg7', 'm67', 'bandage'], ['m67', 'bandage'], ['repair', 'grapple']];
+export const slotWeapons: readonly (readonly WeaponId[])[] = [opticWeapons, ['gsh18'], ['rpg7', 'm67', 'bandage'], ['m67', 'bandage'], ['repair', 'grapple', 'designator']];
 export type Loadout = [WeaponId | null, WeaponId | null, WeaponId | null, WeaponId | null, WeaponId | null];
+export function battlefieldLoadout(map: MapId, loadout: Loadout): Loadout {
+  if (map !== 'encounter') return loadout;
+  return loadout.map(id => id === 'designator' ? null : id) as Loadout;
+}
 export const defaultLoadout: Loadout = ['akm', 'gsh18', 'rpg7', null, 'repair'];
 export const repairTool = { range: 4, hpPerSecond: 50 };
 export const bandage = { capacity: 3, duration: 5, interval: 60, range: 3, hp: 100 } as const;
-export const isUtility = (id: WeaponId) => id === 'repair' || id === 'bandage' || id === 'grapple';
+export const isUtility = (id: WeaponId) => id === 'repair' || id === 'bandage' || id === 'grapple' || id === 'designator';
 export const optics = {
   iron: { label: '机械瞄具', magnification: 1 },
   dot: { label: '1× 红点', magnification: 1 },
@@ -56,7 +66,7 @@ export const optics = {
 } as const;
 export type Optic = keyof typeof optics;
 export const defaultOptics = {
-  gsh18: 'iron', akm: 'iron', m4a1: 'iron', rpg7: 'iron', mk17: 'scope8', m250: 'iron', m67: 'iron', repair: 'iron', bandage: 'iron', grapple: 'iron',
+  gsh18: 'iron', akm: 'iron', m4a1: 'iron', rpg7: 'iron', mk17: 'scope8', m250: 'iron', m67: 'iron', repair: 'iron', bandage: 'iron', grapple: 'iron', designator: 'iron',
 } satisfies Record<WeaponId, Optic>;
 export function compatibleOptics(id: WeaponId): readonly Optic[] {
   if ((opticWeapons as readonly WeaponId[]).includes(id)) return ['iron', 'dot', 'holo', 'scope2', 'scope4', 'scope8'];
@@ -81,6 +91,7 @@ export const weapons = {
   repair: { ...weapon, label: '维修喷枪', damage: 0, capacity: 1, range: repairTool.range, selectable: false },
   bandage: { ...weapon, label: '绷带', damage: 0, capacity: bandage.capacity, range: bandage.range, selectable: false },
   grapple: { ...weapon, label: '攀爬钩爪', damage: 0, capacity: 1, selectable: false },
+  designator: { ...weapon, label: '激光指示器', damage: 0, capacity: 1, range: 1200, selectable: false },
 };
 export const recoilDelay = 0.16;
 export const recoilOnset = 0.028;

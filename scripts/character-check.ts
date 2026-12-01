@@ -5,7 +5,6 @@ import { DesertVisuals } from '../src/desert-visuals';
 import { UrbanMaterials } from '../src/urban-materials';
 import { RocketSmoke } from '../src/rocket-smoke';
 import { RangeCombat } from '../src/combat';
-import { bakeCrowdFront, zombieAtlas } from '../src/zombie-art';
 import type { UrbanLayout } from '../src/cqb';
 import { createPushCity, generatePushChunk } from '../src/push-map';
 import { FrameBudget } from '../src/frame-budget';
@@ -149,22 +148,6 @@ async function check() { try {
     const expiredSmoke = read()[0];
     if (Math.abs(liveSmoke[0]-expiredSmoke[0]) < 12) errors.push('Rocket smoke failed live/expired pixel comparison');
     smoke.dispose();
-    const reference = new WebGLRenderer();
-    const skins = Array.from({ length: 5 }, (_,i) => zombieAtlas(i));
-    const baseline = await bakeCrowdFront(reference, skins);
-    const candidate = await bakeCrowdFront(renderer, skins);
-    const centroid = (image: HTMLCanvasElement) => {
-      const { data } = image.getContext('2d')!.getImageData(0,0,image.width,image.height);
-      let sum = 0, height = 0;
-      for (let i=3; i<data.length; i+=4) { sum += data[i]; height += data[i] * Math.floor((i/4)/image.width); }
-      return { sum, y: height/sum };
-    };
-    for (const [i,front] of candidate.entries()) {
-      const a = centroid(baseline[i].image), b = centroid(front.image);
-      if (!b.sum || Math.abs(a.y-b.y)>2 || Math.abs(a.sum-b.sum)>a.sum*.06) errors.push('Crowd atlas mismatch '+i+' '+JSON.stringify([a,b]));
-    }
-    for (const tex of [...skins,...baseline,...candidate]) tex.dispose();
-    reference.dispose(); reference.forceContextLoss();
     wall.geometry.dispose(); marker.geometry.dispose(); wall.material.dispose(); marker.material.dispose();
   }
   const base = {

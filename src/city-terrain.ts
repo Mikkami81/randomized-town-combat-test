@@ -1,5 +1,5 @@
 type Pad = { x: number; z: number; w: number; d: number; y: number };
-export type CityTerrain = { columns: number; step: number; heights: number[] };
+export type CityTerrain = { columns: number; rows?: number; step: number; heights: number[] };
 const width = 500;
 const step = 2;
 const columns = width / step + 1;
@@ -50,27 +50,43 @@ export function makeCityTerrain(hash: number, chunkX: number, chunkZ: number, pa
   return { columns, step, heights };
 }
 
+// Match the triangle split used by cityTerrainMesh so movement and collision share the rendered height.
 export function cityGround(terrain: CityTerrain, x: number, z: number) {
-  const { columns, step, heights } = terrain;
-  const edge = (columns - 1) * step / 2;
-  const col = Math.max(0, Math.min(columns - 1, (x + edge) / step));
-  const row = Math.max(0, Math.min(columns - 1, (z + edge) / step));
-  const ix = Math.min(columns - 2, Math.floor(col)), iz = Math.min(columns - 2, Math.floor(row));
+  const { columns, rows = columns, step, heights } = terrain;
+  const halfX = (columns - 1) * step / 2, halfZ = (rows - 1) * step / 2;
+  const col = Math.max(0, Math.min(columns - 1, (x + halfX) / step));
+  const row = Math.max(0, Math.min(rows - 1, (z + halfZ) / step));
+  const ix = Math.min(columns - 2, Math.floor(col)), iz = Math.min(rows - 2, Math.floor(row));
   const u = col - ix, v = row - iz, i = iz * columns + ix;
   const a = heights[i], b = heights[i + 1], c = heights[i + columns], d = heights[i + columns + 1];
   return u + v <= 1 ? a + (b - a) * u + (c - a) * v : d + (c - d) * (1 - u) + (b - d) * (1 - v);
 }
 
-export function cityTerrainMesh({ columns, step, heights }: CityTerrain) {
-  const vertices = new Float32Array(heights.length * 3);
-  const indices = new Uint32Array((columns - 1) ** 2 * 6);
-  const edge = (columns - 1) * step / 2;
+export type TerrainCells = { column: number; row: number; width: number; depth: number };
+
+export function cityTerrainRegions(terrain: CityTerrain, meters: number) {
+  const cellsX = terrain.columns - 1, cellsZ = (terrain.rows ?? terrain.columns) - 1;
+  const span = Math.max(1, Math.round(meters / terrain.step));
+  const regions: TerrainCells[] = [];
+  for (let row = 0; row < cellsZ; row += span) for (let column = 0; column < cellsX; column += span) {
+    regions.push({ column, row, width: Math.min(span, cellsX - column), depth: Math.min(span, cellsZ - row) });
+  }
+  return regions;
+}
+
+export function cityTerrainMesh({ columns, rows = columns, step, heights }: CityTerrain,
+  { column, row, width, depth }: TerrainCells = { column: 0, row: 0, width: columns - 1, depth: rows - 1 }) {
+  const stride = width + 1;
+  const vertices = new Float32Array(stride * (depth + 1) * 3);
+  const indices = new Uint32Array(width * depth * 6);
+  const halfX = (columns - 1) * step / 2, halfZ = (rows - 1) * step / 2;
   let face = 0;
-  for (let iz = 0; iz < columns; iz += 1) for (let ix = 0; ix < columns; ix += 1) {
-    const i = iz * columns + ix;
-    vertices.set([ix * step - edge, heights[i], iz * step - edge], i * 3);
-    if (ix + 1 < columns && iz + 1 < columns) {
-      indices.set([i, i + columns, i + 1, i + 1, i + columns, i + columns + 1], face);
+  for (let iz = 0; iz <= depth; iz++) for (let ix = 0; ix <= width; ix++) {
+    const i = iz * stride + ix;
+    vertices.set([(column + ix) * step - halfX, heights[(row + iz) * columns + column + ix],
+      (row + iz) * step - halfZ], i * 3);
+    if (ix < width && iz < depth) {
+      indices.set([i, i + stride, i + 1, i + 1, i + stride, i + stride + 1], face);
       face += 6;
     }
   }
@@ -78,13 +94,13 @@ export function cityTerrainMesh({ columns, step, heights }: CityTerrain) {
 }
 
 export function cityPavement(terrain: CityTerrain, x: number, z: number, w: number, d: number, lift: number) {
-  const { columns, step } = terrain;
-  const edge = (columns - 1) * step / 2;
-  const left = Math.max(-edge, x - w / 2), right = Math.min(edge, x + w / 2);
-  const front = Math.max(-edge, z - d / 2), back = Math.min(edge, z + d / 2);
+  const { columns, rows = columns, step } = terrain;
+  const halfX = (columns - 1) * step / 2, halfZ = (rows - 1) * step / 2;
+  const left = Math.max(-halfX, x - w / 2), right = Math.min(halfX, x + w / 2);
+  const front = Math.max(-halfZ, z - d / 2), back = Math.min(halfZ, z + d / 2);
   const vertices: number[] = [];
-  for (let cellZ = Math.floor((front + edge) / step) * step - edge; cellZ < back; cellZ += step) {
-    for (let cellX = Math.floor((left + edge) / step) * step - edge; cellX < right; cellX += step) {
+  for (let cellZ = Math.floor((front + halfZ) / step) * step - halfZ; cellZ < back; cellZ += step) {
+    for (let cellX = Math.floor((left + halfX) / step) * step - halfX; cellX < right; cellX += step) {
       const x0 = Math.max(left, cellX), x1 = Math.min(right, cellX + step);
       const z0 = Math.max(front, cellZ), z1 = Math.min(back, cellZ + step);
       const diagonal = cellX + cellZ + step;

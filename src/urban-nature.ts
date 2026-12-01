@@ -6,7 +6,8 @@ import {
 import { mergeGeometries } from 'three/addons/utils/BufferGeometryUtils.js';
 import type { UrbanLayout } from './cqb';
 import { citySeed } from './city-terrain';
-import { overlaps } from './street-layout';
+import { overlaps, rectIndex, streetFootprint } from './street-layout';
+import { roadOverlapsRect } from './roads';
 import { seededRandom } from './terrain';
 import { tileNoise } from './urban-materials';
 
@@ -43,7 +44,9 @@ function grassTexture() {
 
 export class StreetPlants {
   readonly root = new Group();
-  private readonly patches: { x: number; z: number; near: InstancedMesh; far: InstancedMesh }[] = [];
+  private readonly patches = new Map<string, { x: number; z: number; near: InstancedMesh; far: InstancedMesh } | undefined>();
+  private createPatch?: (x: number, z: number) => { x: number; z: number; near: InstancedMesh; far: InstancedMesh } | undefined;
+  private static readonly patchSize = 24;
   private readonly map = grassTexture();
   private readonly material = new MeshLambertMaterial({ map: this.map, alphaTest: .43, side: DoubleSide });
   private readonly plane = new PlaneGeometry(1, 1).translate(0, .5, 0);
@@ -55,59 +58,88 @@ export class StreetPlants {
   })();
 
   constructor(layout: UrbanLayout, ground: (x: number, z: number) => number) {
-    if (layout.push) return;
-    const patch = 24, warm = layout.theme !== 'temperate';
+    if (layout.push && !layout.plannedGround) return;
+    const patch = StreetPlants.patchSize, warm = layout.theme !== 'temperate';
     const origin = layout.worldOrigin ?? { x: 0, z: 0 };
     const seed = citySeed(`${layout.seed ?? 'CQB'}|plants`);
-    const mask = [...layout.roads, ...layout.plazas, ...layout.buildings, ...(layout.streetProps ?? []),
+    const axisRoads = layout.roads.filter(road => !road.angle);
+    const rotatedRoads = rectIndex(layout.roads.filter(road => road.angle).map(road =>
+      ({ ...streetFootprint({ ...road, yaw: road.angle! }), road })));
+    const mask = rectIndex([...axisRoads, ...layout.plazas, ...layout.buildings, ...(layout.streetProps ?? []),
       ...layout.blocks.filter(b => b.kind !== 'boundary').map(b => ({ x: b.x, z: b.z, w: b.width, d: b.depth })),
-      ...layout.wrecks.map(wreck => ({ ...wreck, w: 8, d: 4 }))];
+      ...layout.wrecks.map(wreck => ({ ...wreck, w: 8, d: 4 }))]);
     const model = new Object3D();
     const a = new Color(warm ? 0x887c41 : 0x48652a), b = new Color(warm ? 0xc3a567 : 0x83a74a), tint = new Color();
-    for (let x = -layout.size.length / 2; x < layout.size.length / 2; x += patch) {
-      for (let z = -layout.size.width / 2; z < layout.size.width / 2; z += patch) {
-        const centerX = x + patch / 2, centerZ = z + patch / 2;
-        const excluded = mask.filter(rect => overlaps({ x: centerX, z: centerZ, w: patch, d: patch }, rect, 1));
-        const samples: { x: number; z: number; size: number; angle: number; tone: number }[] = [];
-        const stride = warm ? 3.8 : 2.5;
-        for (let wx = Math.ceil((x + origin.x) / stride) * stride; wx < x + origin.x + patch; wx += stride) {
-          for (let wz = Math.ceil((z + origin.z) / stride) * stride; wz < z + origin.z + patch; wz += stride) {
-            const roll = seededRandom(seed ^ Math.imul(Math.round(wx / stride), 73856093) ^ Math.imul(Math.round(wz / stride), 19349663));
-            const patchiness = tileNoise(wx / 250, wz / 250, 9, seed);
-            if (roll() > (warm ? .20 : .64) * (.2 + patchiness * 1.35)) continue;
-            const lx = wx - origin.x + (roll() - .5) * stride * .85, lz = wz - origin.z + (roll() - .5) * stride * .85;
-            const point = { x: lx, z: lz, w: .26, d: .26 };
-            if (Math.abs(lx) > layout.size.length / 2 - .4 || Math.abs(lz) > layout.size.width / 2 - .4
-              || excluded.some(rect => overlaps(point, rect, .35))) continue;
-            samples.push({ x: lx, z: lz, size: .25 + roll() ** 1.65 * (warm ? .52 : .86), angle: roll() * Math.PI, tone: roll() });
-          }
+    this.createPatch = (x, z) => {
+      if (x >= layout.size.length / 2 || z >= layout.size.width / 2
+        || x + patch <= -layout.size.length / 2 || z + patch <= -layout.size.width / 2) return;
+      const centerX = x + patch / 2, centerZ = z + patch / 2;
+      const excluded = new Set<Parameters<typeof overlaps>[0]>();
+      const area = { x: centerX, z: centerZ, w: patch, d: patch };
+      mask.some(area, 1, rect => {
+        if (overlaps(area, rect, 1)) excluded.add(rect);
+        return false;
+      });
+      const obstacles = [...excluded];
+      const samples: { x: number; z: number; size: number; angle: number; tone: number }[] = [];
+      const stride = warm ? 3.5 : 2.5;
+      for (let wx = Math.ceil((x + origin.x) / stride) * stride; wx < x + origin.x + patch; wx += stride) {
+        for (let wz = Math.ceil((z + origin.z) / stride) * stride; wz < z + origin.z + patch; wz += stride) {
+          const roll = seededRandom(seed ^ Math.imul(Math.round(wx / stride), 73856093) ^ Math.imul(Math.round(wz / stride), 19349663));
+          const patchiness = tileNoise(wx / 250, wz / 250, 9, seed);
+          if (roll() > (warm ? .31 : .64) * (.2 + patchiness * 1.35)) continue;
+          const lx = wx - origin.x + (roll() - .5) * stride * .85, lz = wz - origin.z + (roll() - .5) * stride * .85;
+          const point = { x: lx, z: lz, w: .26, d: .26 };
+          if (Math.abs(lx) > layout.size.length / 2 - .4 || Math.abs(lz) > layout.size.width / 2 - .4
+            || obstacles.some(rect => overlaps(point, rect, .35))
+            || rotatedRoads.some(point, .35, ({ road }) => roadOverlapsRect(road, point, .35))
+            || layout.plannedGround && ground(lx, lz) <= layout.plannedGround.waterY + .08) continue;
+          samples.push({ x: lx, z: lz, size: .25 + roll() ** 1.65 * (warm ? .52 : .86), angle: roll() * Math.PI, tone: roll() });
         }
-        if (!samples.length) continue;
-        const near = new InstancedMesh(this.cross, this.material, samples.length);
-        const far = new InstancedMesh(this.plane, this.material, samples.length);
-        for (const [i, plant] of samples.entries()) {
-          model.position.set(plant.x, ground(plant.x, plant.z) - .012, plant.z);
-          model.rotation.y = plant.angle;
-          model.scale.set(plant.size * 1.28, plant.size, plant.size * 1.28);
-          model.updateMatrix();
-          tint.copy(a).lerp(b, plant.tone);
-          for (const batch of [near, far]) {
-            batch.setMatrixAt(i, model.matrix);
-            batch.setColorAt(i, tint);
-          }
-        }
-        for (const batch of [near, far]) {
-          batch.computeBoundingSphere();
-          batch.receiveShadow = true;
-          this.root.add(batch);
-        }
-        this.patches.push({ x: centerX, z: centerZ, near, far });
       }
-    }
+      if (!samples.length) return;
+      const near = new InstancedMesh(this.cross, this.material, samples.length);
+      const far = new InstancedMesh(this.plane, this.material, samples.length);
+      for (const [i, plant] of samples.entries()) {
+        model.position.set(plant.x, ground(plant.x, plant.z) - .012, plant.z);
+        model.rotation.y = plant.angle;
+        model.scale.set(plant.size * 1.28, plant.size, plant.size * 1.28);
+        model.updateMatrix();
+        tint.copy(a).lerp(b, plant.tone);
+        for (const batch of [near, far]) {
+          batch.setMatrixAt(i, model.matrix);
+          batch.setColorAt(i, tint);
+        }
+      }
+      for (const batch of [near, far]) {
+        batch.computeBoundingSphere();
+        batch.receiveShadow = true;
+        this.root.add(batch);
+      }
+      return { x: centerX, z: centerZ, near, far };
+    };
   }
 
   update(camera: PerspectiveCamera) {
-    for (const patch of this.patches) {
+    if (!this.createPatch) return;
+    const size = StreetPlants.patchSize;
+    const ix = Math.floor(camera.position.x / size), iz = Math.floor(camera.position.z / size);
+    for (let x = ix - 4; x <= ix + 4; x++) for (let z = iz - 4; z <= iz + 4; z++) {
+      const key = x + ':' + z;
+      if (!this.patches.has(key)) this.patches.set(key, this.createPatch(x * size, z * size));
+    }
+    for (const [key, patch] of this.patches) {
+      const [x, z] = key.split(':').map(Number);
+      if (Math.abs(x - ix) > 5 || Math.abs(z - iz) > 5) {
+        if (patch) {
+          this.root.remove(patch.near, patch.far);
+          patch.near.dispose();
+          patch.far.dispose();
+        }
+        this.patches.delete(key);
+        continue;
+      }
+      if (!patch) continue;
       const distance = Math.hypot(camera.position.x - patch.x, camera.position.z - patch.z);
       patch.near.visible = distance < 43;
       patch.far.visible = distance >= 43 && distance < 82;
@@ -115,7 +147,8 @@ export class StreetPlants {
   }
 
   dispose() {
-    for (const { near, far } of this.patches) { near.dispose(); far.dispose(); }
+    for (const patch of this.patches.values()) if (patch) { patch.near.dispose(); patch.far.dispose(); }
+    this.patches.clear();
     this.map.dispose(); this.material.dispose(); this.plane.dispose(); this.cross.dispose();
   }
 }

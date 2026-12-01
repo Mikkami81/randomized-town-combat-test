@@ -1,23 +1,38 @@
 import {
   BoxGeometry, CanvasTexture, CircleGeometry, Color, CylinderGeometry, Group, InstancedMesh, Mesh, MeshBasicMaterial, TorusGeometry,
-  MeshLambertMaterial, PointLight, MathUtils, type BufferGeometry, type PerspectiveCamera,
+  MeshLambertMaterial, PointLight, MathUtils, Sphere, type BufferGeometry, type Frustum, type PerspectiveCamera,
 } from 'three';
 import { batchOpaqueMeshes } from './opaque-batch';
 import type { StreetProp } from './street-layout';
+import { addStreetDetail } from './street-detail-models';
 import { texturedBatch, type UrbanMaterials } from './urban-materials';
+import { StaticGeometryGroup } from './static-geometry-group';
 
 const cube = new BoxGeometry();
 const wheel = new CylinderGeometry(1, 1, 1, 12);
 const cone = new CylinderGeometry(.65, 1, 1, 8);
 const jar = new CylinderGeometry(.77, .92, 1, 10);
 const bicycleRim = new TorusGeometry(.31, .025, 5, 14);
+const smallStreetDetail = new Set<StreetProp['kind']>([
+  'paving-patch', 'weeds', 'scattered-litter', 'packing-boxes', 'bagged-rubbish', 'potted-plants', 'debris',
+]);
 
 export class StreetVisuals {
-  addLightSources(props: readonly StreetProp[]) { this.lamps.push(...props.filter(p => p.kind === 'lamp')); }
-  readonly root = new Group();
-  private readonly lamps: StreetProp[] = [];
-  private readonly lit = new Group();
+  addLightSources(props: readonly StreetProp[]) {
+    for (const prop of props) if (prop.kind === 'lamp') this.addLamp(prop);
+  }
+  readonly root = new StaticGeometryGroup();
+  readonly lightRoot = new StaticGeometryGroup();
+  private readonly lamps = new Map<string, StreetProp[]>();
+  private addLamp(lamp: StreetProp) {
+    const key = `${Math.floor(lamp.x / 32)}:${Math.floor(lamp.z / 32)}`;
+    const bucket = this.lamps.get(key);
+    if (bucket) bucket.push(lamp);
+    else this.lamps.set(key, [lamp]);
+  }
+  private readonly lit = new StaticGeometryGroup();
   private readonly lights = Array.from({ length: 8 }, () => new PointLight(0xffca83, 0, 20, 2));
+  private readonly lampVisibility = new Sphere(undefined, 20);
   private readonly slots: (StreetProp | undefined)[] = Array(8).fill(undefined);
   private readonly glow = new Group();
   private readonly lampGlow = { value: 0 };
@@ -26,8 +41,10 @@ export class StreetVisuals {
   private readonly halo = new MeshBasicMaterial({ name: 'street-lamp-glow', color: 0xffbb68, transparent: true, depthWrite: false, opacity: 0 });
   private readonly dayLens = new Color(0xbda584);
   private readonly nightLens = new Color(0xffdf9c);
+  private readonly chunks: { x: number; z: number; group: Group; detail: boolean }[] = [];
 
-  constructor(props: readonly StreetProp[], surfaces: UrbanMaterials, origin: { x: number; z: number }) {
+  constructor(props: readonly StreetProp[], surfaces: UrbanMaterials, origin: { x: number; z: number },
+    private readonly regional = false, realtimeLights = true, private readonly baked = false) {
     this.lampLens = surfaces.streetLampLens(this.lampGlow) ?? new MeshBasicMaterial({ color: 0xbda584 });
     const canvas = document.createElement('canvas');
     canvas.width = canvas.height = 64;
@@ -49,7 +66,8 @@ export class StreetVisuals {
     const chunks = new Map<string, Group>();
     const rust = 0x655043, steel = 0x555956, tire = 0x282925, glass = 0x4b625f, wood = 0x896247, cloth = 0xa99164;
     for (const prop of props) {
-      const cell = `${Math.floor(prop.x / 55)}:${Math.floor(prop.z / 55)}`;
+      const detail = this.regional && smallStreetDetail.has(prop.kind) && !prop.solid;
+      const cell = `${Math.floor(prop.x / 55)}:${Math.floor(prop.z / 55)}:${Number(detail)}`;
       let chunk = chunks.get(cell);
       if (!chunk) chunks.set(cell, chunk = new Group());
       const sin = Math.sin(prop.yaw), cos = Math.cos(prop.yaw);
@@ -195,12 +213,16 @@ export class StreetVisuals {
         case 'bicycle': {
           for (const x of [-.55, .54]) add(x, .32, 0, 1, 1, 1, tire, bicycleRim);
           for (const [x, y, size, pitch] of [[-.28, .51, .64, .73], [.29, .53, .62, -.93], [-.02, .65, .52, .03], [-.4, .43, .5, .45]]) {
-            add(x, y, 0, size, .042, .045, 0x68634d, cube, pitch);
+            add(x, y, 0, size, .042, .045, body, cube, pitch);
           }
           add(-.21, .77, 0, .23, .065, .11, tire);
           add(.43, .91, -.06, .065, .09, .36, steel);
           // The bent front fork and dark wheel distinguish it from a parked motorcycle.
           add(.46, .62, 0, .045, .62, .045, rust, cube, -.17);
+          if (prop.variant % 2 === 1) {
+            add(-.56, .69, 0, .46, .033, .22, steel);
+            add(-.61, .51, -.075, .035, .37, .034, steel, cube, -.28);
+          }
           break;
         }
         case 'trash-pile':
@@ -226,7 +248,7 @@ export class StreetVisuals {
             i % 2 ? 0x777b4f : 0xa29661, cube, i * .24);
           break;
         case 'lamp': {
-          this.lamps.push(prop);
+          if (realtimeLights) this.addLamp(prop);
           add(0, .15, 0, .29, .30, .29, 0x797373);
           add(0, 2.38, 0, .095, 4.68, .095, steel);
           add(0, 4.68, -.49, .082, .075, 1.04, steel);
@@ -251,15 +273,17 @@ export class StreetVisuals {
           add(.65, 1.08, -.24, .55, .20, .36, wood);
           break;
         }
-        case 'car': case 'van': case 'bus': {
+        case 'car': case 'van': case 'bus': case 'hatchback': case 'pickup': case 'delivery-truck': {
           const bus = prop.kind === 'bus', van = prop.kind === 'van';
+          const pickup = prop.kind === 'pickup', truck = prop.kind === 'delivery-truck', hatch = prop.kind === 'hatchback';
           const length = Math.max(prop.w, prop.d), width = Math.min(prop.w, prop.d);
           const radius = bus ? .46 : .32;
           add(0, bus ? .89 : .55, 0, length * .94, bus ? .9 : .64, width * .95, body);
           add(-length * .44, bus ? .67 : .43, 0, .14, .20, width, steel);
           add(length * .44, bus ? .66 : .43, 0, .14, .20, width, rust);
           for (const x of [-length * .32, length * .31]) for (const z of [-width * .43, width * .43]) {
-            add(x, radius, z, radius, width * .15, radius, tire, wheel, Math.PI / 2, Math.PI / 2);
+            add(x, radius, z, radius, width * .15, radius, tire, wheel).rotation.x = Math.PI / 2;
+            add(x, radius, z + Math.sign(z) * width * .07, radius * .47, .03, radius * .47, steel, wheel).rotation.x = Math.PI / 2;
           }
           if (bus) {
             add(0, 2.69, 0, length * .91, .24, width * .95, body);
@@ -276,21 +300,41 @@ export class StreetVisuals {
             add(length * .445, 1.95, 0, .07, 1.12, width * .85, glass);
             add(-length * .29, 1.96, width * .49, .08, 1.24, .51, steel, cube, 0, -.23);
           } else {
-            add(van ? .22 : -.20, van ? 1.38 : 1.02, 0, length * (van ? .76 : .48), van ? 1.05 : .64, width * .86, glass);
-            add(van ? .22 : -.22, van ? 1.92 : 1.36, 0, length * (van ? .80 : .51), .13, width * .89, body);
-            add(.18, van ? 1.15 : .94, 0, .18, van ? 1.12 : .72, width * .91, body);
+            const cabX = truck ? -length * .3 : pickup ? -length * .17 : hatch ? .18 : van ? .12 : -.2;
+            const cabLength = length * (truck ? .27 : pickup ? .43 : hatch ? .59 : van ? .76 : .48);
+            const top = truck ? 2.2 : pickup ? 1.55 : van ? 1.92 : 1.36;
+            add(cabX, (.86 + top) / 2, 0, cabLength, top - .86, width * .86, glass);
+            add(cabX, top, 0, cabLength + .09, .13, width * .89, body);
+            add(cabX + .09, (.86 + top) / 2, 0, .12, top - .83, width * .88, body);
+            if (pickup) for (const z of [-width * .41, width * .41])
+              add(length * .275, .97, z, length * .37, .29, .14, body);
+            if (truck) {
+              add(length * .18, 1.58, 0, length * .58, 2.06, width * .96, 0xa8a298);
+              add(length * .474, 1.59, 0, .035, 2.02, .045, steel);
+            }
+            for (const side of [-1, 1]) {
+              add(-length * .466, .69, side * width * .31, .045, .12, .23, 0xcbbd94);
+              add(length * .468, .68, side * width * .37, .035, .105, .18, 0x8a4a42);
+              if (prop.variant >= 3) add(length * .22, .405, side * width * .477, .59, .16, .018, rust, cube, .08 * side);
+            }
           }
           break;
         }
-        case 'motorcycle': case 'cart': {
-          const bike = prop.kind === 'motorcycle';
-          for (const x of [-.70, .70]) add(x, .28, 0, .29, bike ? .14 : .45, .29, tire, wheel, Math.PI / 2, Math.PI / 2);
+        case 'motorcycle': case 'scooter': case 'cart': {
+          const scooter = prop.kind === 'scooter';
+          const bike = prop.kind !== 'cart';
+          for (const x of [-.66, .66]) add(x, .28, 0, .28, bike ? .14 : .34, .28, tire, wheel).rotation.x = Math.PI / 2;
           add(0, .49, 0, 1.65, .16, bike ? .22 : .78, bike ? steel : wood);
           if (bike) {
             add(-.16, .69, 0, .64, .29, .38, body);
             add(.37, .79, 0, .47, .12, .31, tire);
             add(-.77, .86, 0, .08, .58, .1, steel, cube, -.18);
             add(-.78, 1.09, 0, .09, .07, .62, steel);
+            if (scooter) {
+              add(-.55, .67, 0, .22, .55, .48, body, cone, -.23);
+              add(.45, .61, 0, .61, .34, .43, body, cone, -.07);
+              add(-.66, .89, 0, .075, .12, .24, 0xd3c6a8);
+            }
           } else {
             add(.17, .78, 0, 1.03, .36, .68, wood);
             add(-.72, .85, -.31, .86, .06, .06, steel, cube, -.44);
@@ -320,15 +364,19 @@ export class StreetVisuals {
             i % 2 ? rust : cloth, cone, i * .19, i * .81);
           break;
         }
+        default:
+          addStreetDetail(prop, add);
       }
     }
-    for (const chunk of chunks.values()) {
+    for (const [key, chunk] of chunks) {
       const metal = (chunk.children as Mesh[]).filter(mesh => mesh.material === materials.get(steel));
       if (metal.length) {
         chunk.remove(...metal);
         chunk.add(texturedBatch(metal, 'metal', surfaces, origin, true));
       }
       batchOpaqueMeshes(chunk, { cast: true, receive: true });
+      const [x, z, detail] = key.split(':').map(Number);
+      this.chunks.push({ x: (x + .5) * 55, z: (z + .5) * 55, group: chunk, detail: Boolean(detail) });
       this.root.add(chunk);
     }
     for (const group of [this.lit, this.glow]) {
@@ -343,29 +391,60 @@ export class StreetVisuals {
       group.clear();
       group.add(batch);
     }
-    this.lit.add(...this.lights);
-    this.root.add(this.lit, this.glow);
+    if (realtimeLights) this.lightRoot.addDynamic(...this.lights);
+    this.root.addDynamic(this.lit);
+    this.root.add(this.glow);
     this.glow.visible = false;
   }
 
-  update(camera: PerspectiveCamera, daylight: number, lightingDistance: number, dt: number) {
+  update(camera: PerspectiveCamera, daylight: number, lightingDistance: number, dt: number, frustum: Frustum) {
     const night = Math.max(0, 1 - daylight * 2.6);
+    if (this.root.visible) for (const { x, z, group, detail } of this.chunks) {
+      const distance = (camera.position.x - x) ** 2 + camera.position.y ** 2 + (camera.position.z - z) ** 2;
+      const range = detail ? (group.visible ? 135 : 115) : 380;
+      group.visible = distance < range ** 2;
+    }
     this.lampLens.color.copy(this.dayLens).lerp(this.nightLens, night);
     this.lampGlow.value = night;
     this.glow.visible = night > .06;
     this.halo.opacity = night * .27;
-    const distanceTo = (lamp: StreetProp) => Math.hypot(lamp.x - camera.position.x, lamp.z - camera.position.z);
-    const nearest = night > .001 ? this.lamps.map(lamp => ({ lamp,
-      distance: distanceTo(lamp) * (this.slots.includes(lamp) ? .88 : 1) }))
-      .filter(entry => distanceTo(entry.lamp) < lightingDistance).sort((a, b) => a.distance - b.distance).slice(0, this.lights.length) : [];
+    if (!this.lightRoot.children.length) return;
+    const range = lightingDistance;
+    const distanceTo = (lamp: StreetProp) => Math.hypot(lamp.x - camera.position.x, lamp.z - camera.position.z,
+      this.baked ? (lamp.y + 4.44 - camera.position.y) * 1.8 : 0);
+    const nearest: { lamp: StreetProp; distance: number; priority: number }[] = [];
+    const { x, z } = camera.position;
+    if (this.root.visible && night > .001) {
+      for (let ix = Math.floor((x - range) / 32); ix <= Math.floor((x + range) / 32); ix++)
+        for (let iz = Math.floor((z - range) / 32); iz <= Math.floor((z + range) / 32); iz++)
+          for (const lamp of this.lamps.get(`${ix}:${iz}`) ?? []) {
+            const distance = distanceTo(lamp);
+            if (distance < range) nearest.push({ lamp, distance, priority: distance * (this.slots.includes(lamp) ? .88 : 1) });
+          }
+    }
+    nearest.sort((a, b) => a.priority - b.priority);
+    const selected = new Set<StreetProp>();
+    // Keep two slots available down the visible road when the bake covers the rest.
+    if (this.baked && range >= 150) for (const fraction of [.8, .55]) {
+      const entry = nearest.find(({ lamp, distance }) => {
+        if (distance < range * fraction || selected.has(lamp)) return false;
+        this.lampVisibility.center.set(lamp.x, lamp.y + 4.44, lamp.z);
+        return frustum.intersectsSphere(this.lampVisibility);
+      });
+      if (entry) selected.add(entry.lamp);
+    }
+    for (const { lamp } of nearest) {
+      if (selected.size === this.lights.length) break;
+      selected.add(lamp);
+    }
     for (const [i, light] of this.lights.entries()) {
       let lamp = this.slots[i];
-      const wanted = lamp && nearest.some(entry => entry.lamp === lamp);
-      const fade = wanted ? MathUtils.smoothstep(lightingDistance - distanceTo(lamp!), 0, Math.min(18, lightingDistance * .2)) : 0;
+      const wanted = lamp && selected.has(lamp);
+      const fade = wanted ? MathUtils.smoothstep(range - distanceTo(lamp!), 0, this.baked ? 18 : range * .18) : 0;
       light.intensity = MathUtils.damp(light.intensity, 96 * night * fade, 7, dt);
       // Keep shader light counts stable and change source locations only after fading out.
       if (!wanted && light.intensity < .08) {
-        this.slots[i] = lamp = nearest.find(entry => !this.slots.includes(entry.lamp))?.lamp;
+        this.slots[i] = lamp = [...selected].find(candidate => !this.slots.includes(candidate));
         light.intensity = 0;
       }
       if (!lamp) continue;
@@ -380,6 +459,7 @@ export class StreetVisuals {
 
   dispose() {
     for (const group of [this.lit, this.glow]) for (const mesh of group.children) if (mesh instanceof InstancedMesh) mesh.dispose();
+    this.lightRoot.removeFromParent();
     this.glowMap.dispose();
   }
 }

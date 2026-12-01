@@ -129,8 +129,8 @@ try {
     navigation.trackSquadLane('friendly:1', { x: 0, y: 0, z: 0 }, [{ x: 150, y: 0, z: 0 }]);
     const conflicts = (team, z) => navigation.squadLaneConflict(team, { x: 0, y: 0, z },
       [{ x: 150, y: 0, z }], { x: 150, y: 0, z });
-    assert.ok(conflicts('friendly:2', 19), 'A parallel route inside 20m did not see the reservation');
-    assert.ok(!conflicts('friendly:2', 21) && !conflicts('hostile:2', 0) && !conflicts('friendly:1', 0));
+    assert.ok(conflicts('friendly:2', 31), 'A parallel route inside 32m did not see the reservation');
+    assert.ok(!conflicts('friendly:2', 33) && !conflicts('hostile:2', 0) && !conflicts('friendly:1', 0));
     navigation.pruneSquadLanes(new Map());
     assert.ok(!conflicts('friendly:2', 0), 'A departed squad still reserved the road');
     navigation.dispose();
@@ -156,8 +156,8 @@ try {
     assert.ok(train.length >= 3, JSON.stringify(troops.map(a => ({id:a.botId,x:a.x,z:a.z,y:a.y,d:a.cqb.squadProgress,to:a.cqb.squadWaypoint, state:a.cqb.state}))));
     assert.ok(train.slice(1).every((actor, index) => {
       const space = Math.hypot(actor.x - train[index].x, actor.z - train[index].z);
-      return space >= 1 && space <= 15;
-    }), 'Established column spacing was outside 1–15 metres');
+      return space >= 3.5 && space <= 24;
+    }), 'Established open-ground column did not preserve the larger gaps');
     const preserved = first.path;
     first.leader.health.damage(500, combat.time);
     tick();
@@ -376,7 +376,7 @@ try {
   }
 
   for (const [map, seed, expected] of [['cqb', '', 2], ['random', '679f828c4a739253', 12],
-    ['random', 'b4ae81798797a259', 12], ['random', '050d236e3e40fce6', 12], ['push', 'push-first', 5], ['defense', '', 3]]) {
+    ['random', 'b4ae81798797a259', 12], ['random', '050d236e3e40fce6', 12], ['push', 'push-first', 5]]) {
     const authority = await BattlefieldAuthority.create(map, seed, loadSettings(), 120, () => {}, () => {});
     try {
       const before = new Map(authority.combat.targets.map(actor => [actor, { x: actor.x, y: actor.y, z: actor.z }]));

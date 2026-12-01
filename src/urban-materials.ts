@@ -1,11 +1,15 @@
 import {
   CanvasTexture, Float32BufferAttribute, MeshStandardMaterial, RepeatWrapping, SRGBColorSpace,
   Color, Mesh, DataArrayTexture, DataTexture, LinearMipmapLinearFilter, LinearFilter, RGBAFormat, UnsignedByteType, type BufferGeometry,
+  type MeshLambertMaterial,
 } from 'three';
 import { mergeGeometries } from 'three/addons/utils/BufferGeometryUtils.js';
 import { cqbColors, type Material } from './cqb';
+import { NightLighting } from './night-lighting';
+import type { FixedRegion } from './fixed-region';
+import type { WorldPoint } from './city-plan';
 
-export type Surface = Material | 'sand' | 'asphalt' | 'dust' | 'floor' | 'metal' | 'streetDust' | 'streetAsphalt';
+export type Surface = Material | 'sand' | 'asphalt' | 'dust' | 'floor' | 'metal' | 'streetDust' | 'streetAsphalt' | 'alleyPaving' | 'cleanSand';
 const definitions: Record<Surface, [number, number, number, number]> = {
   sandstone: [cqbColors.sandstone, 3.4, .72, 0], plaster: [cqbColors.plaster, 3.8, .93, 0],
   adobe: [cqbColors.adobe, 3.4, .94, 0], mortar: [cqbColors.mortar, 3, .91, 0],
@@ -21,6 +25,8 @@ const definitions: Record<Surface, [number, number, number, number]> = {
   light: [cqbColors.light, 1, .6, 0],
   streetDust: [0xa69b8a, 4.8, .96, 0],
   streetAsphalt: [0x66635d, 5, .94, 0],
+  alleyPaving: [0x938678, 3.1, .98, 0],
+  cleanSand: [0xdfc59a, 5.6, .96, 0],
 };
 
 export function tileNoise(x: number, y: number, cells: number, seed: number) {
@@ -64,10 +70,14 @@ function maps(surface: Surface, seed: number, size = 256) {
       structure = .19 * Math.sin(2 * Math.PI * (u * (surface === 'timber' ? 36 : 56) + mineral * .45));
     } else if (surface === 'fabric') {
       structure = .10 * Math.sin(u * Math.PI * 112) * Math.sin(v * Math.PI * 112);
+    } else if (surface === 'alleyPaving') {
+      const fault = Math.abs(mineral - .47 + (weather - .5) * .18);
+      structure = -.55 * Math.max(0, 1 - fault / .045) - .23 * Number(weather > .67);
     } else if (['asphalt', 'streetAsphalt', 'plaster', 'mortar', 'concrete', 'bluePaint', 'greenPaint'].includes(surface)) {
       structure = -Math.max(0, .085 - Math.abs(mineral - .48)) * (weather > .61 ? 4 : .5);
     }
-    const relief = surface === 'ceramic' || surface === 'glass' ? .08 : surface === 'fabric' ? .5 : 1;
+    const relief = surface === 'ceramic' || surface === 'glass' ? .08
+      : surface === 'cleanSand' ? .3 : surface === 'fabric' ? .5 : 1;
     const value = .91 + ((grain - .5) * .28 + (mineral - .5) * .21 + (weather - .5) * .22) * relief + structure * .36;
     const index = y * size + x, offset = index * 4;
     diffuse.data[offset] = 255 * value;
@@ -97,9 +107,33 @@ export class UrbanMaterials {
   private readonly distant = new Map<Surface, SurfaceMaterial>();
   private distantMaterial?: SurfaceMaterial;
   private layers?: DataArrayTexture;
+  private night?: NightLighting;
   constructor(private anisotropy = 1, private readonly modern?: typeof import('./modern-rendering')) {}
 
   streetLampLens(glow: { value: number }) { return this.modern?.streetLampLens(glow); }
+
+  configureFixedNight(region: FixedRegion, origin: WorldPoint) {
+    if (!region.night) return;
+    this.night ??= new NightLighting(region.night, region.world.city.bounds, origin);
+    this.night.origin.value.set(origin.x, origin.z);
+  }
+
+  updateNight(daylight: number) {
+    if (this.night) this.night.weight.value = Math.max(0, 1 - daylight * 2.6);
+  }
+
+  prepareNight(renderer: { initTexture(texture: DataTexture): unknown }) {
+    if (!this.night) return;
+    renderer.initTexture(this.night.world);
+    renderer.initTexture(this.night.city);
+  }
+
+  applyNight<T extends SurfaceMaterial | MeshLambertMaterial>(material: T): T {
+    if (!this.night) return material;
+    if (this.modern) return this.modern.nightMaterial(material, this.night) as T;
+    this.night.applyLegacy(material as MeshStandardMaterial | MeshLambertMaterial);
+    return material;
+  }
 
   get(surface: Surface, lowResolution = false) {
     const collection = lowResolution ? this.distant : this.surfaces;
@@ -111,11 +145,11 @@ export class UrbanMaterials {
     const material = new MeshStandardMaterial({ color, roughness, metalness, map: albedo, normalMap: lowResolution ? null : normalMap });
     if (surface === 'light') { material.emissive.setHex(0xffce83); material.emissiveIntensity = .8; }
     if (lowResolution) normalMap.dispose();
-    material.normalScale.setScalar(surface === 'sandstone' || surface === 'adobe' ? .52 : .32);
-    if (surface === 'sand' || surface === 'dust' || surface === 'asphalt' || surface === 'streetDust' || surface === 'streetAsphalt') {
+    material.normalScale.setScalar(surface === 'cleanSand' ? .14 : surface === 'sandstone' || surface === 'adobe' ? .52 : .32);
+    if (surface === 'sand' || surface === 'dust' || surface === 'asphalt' || surface === 'streetDust' || surface === 'streetAsphalt' || surface === 'alleyPaving') {
       const pushSurface = surface === 'streetDust' || surface === 'streetAsphalt';
       if (this.modern) {
-        const ground = this.modern.groundMaterial(material, pushSurface);
+        const ground = this.applyNight(this.modern.groundMaterial(material, pushSurface));
         collection.set(surface, ground);
         return ground;
       }
@@ -176,8 +210,9 @@ export class UrbanMaterials {
       };
       material.customProgramCacheKey = () => pushSurface ? 'stochastic-push-ground-v2' : 'stochastic-ground-v1';
     }
-    collection.set(surface, material);
-    return material;
+    const lit = this.applyNight(material);
+    collection.set(surface, lit);
+    return lit;
   }
 
   filtering(anisotropy: number) {
@@ -220,6 +255,7 @@ export class UrbanMaterials {
       };
       this.distantMaterial.customProgramCacheKey = () => 'urban-low-array-v1';
       if (this.modern) this.distantMaterial = this.modern.distantMaterial(this.distantMaterial, this.layers);
+      this.distantMaterial = this.applyNight(this.distantMaterial);
     }
     const result = new Mesh(geometry, this.distantMaterial);
     result.castShadow = result.receiveShadow = true;
@@ -239,6 +275,7 @@ export class UrbanMaterials {
     this.layers?.dispose();
     this.distantMaterial?.map?.dispose();
     this.distantMaterial?.dispose();
+    this.night?.dispose();
   }
 }
 

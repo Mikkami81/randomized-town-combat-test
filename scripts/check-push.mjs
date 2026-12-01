@@ -30,13 +30,21 @@ try {
     const combat = { time: 0, health: { hp: 100 }, checkpoint: { points: [goal] },
       evadeGrenadeVehicle: () => false, evadeRocketVehicle: () => false };
     let peak = 0;
+    let turnedWhileMoving = false;
+    let movedAcrossSharpPivot = false;
+    let minimumCruise = Infinity;
     for (let step = 0; step < 1800; step++) {
       combat.time += 1 / 60;
+      const previous = { x: vehicle.x, z: vehicle.z, yaw: vehicle.yaw };
       crew.stepDriver(combat, 1 / 60);
+      turnedWhileMoving ||= Math.abs(previous.yaw - vehicle.yaw) > 1e-6 && Math.hypot(previous.x - vehicle.x, previous.z - vehicle.z) > 1e-6;
+      if (Math.abs(previous.yaw) > .45 && Math.abs(previous.yaw) < 1.1 && Math.abs(previous.x) < 2 && Math.abs(previous.z + 60) < 2)
+        movedAcrossSharpPivot ||= Math.hypot(previous.x - vehicle.x, previous.z - vehicle.z) > 1e-6;
+      if (vehicle.z < -24 && vehicle.z > -100) minimumCruise = Math.min(minimumCruise, Math.abs(vehicle.speed));
       peak = Math.max(peak, vehicle.speed);
       if (!crew.path.length && Math.abs(vehicle.speed) < .15) break;
     }
-    return { peak, vehicle, crew };
+    return { peak, vehicle, crew, turnedWhileMoving, movedAcrossSharpPivot, minimumCruise };
   }
   const straight = Array.from({ length: 90 }, (_, i) => ({ x: 0, y: 0, z: -(i + 1) * 3 }));
   const xm30Road = driveAlongRoad('xm30', straight);
@@ -51,6 +59,10 @@ try {
   const corner = driveAlongRoad('xm30', [{ x: 0, y: 0, z: -60 }, { x: 60, y: 0, z: -60 }]);
   assert.ok(corner.vehicle.x > 58 && Math.abs(corner.vehicle.z + 60) < 2 && corner.vehicle.speed < 4,
     'XM30 failed to turn: ' + corner.vehicle.x + ' / ' + corner.vehicle.z + ' / ' + corner.vehicle.speed);
+  assert.equal(corner.movedAcrossSharpPivot, false, 'The hull must stop during a sharp pivot');
+  const gentle = driveAlongRoad('xm30', Array.from({ length: 40 }, (_, i) =>
+    ({ x: .75 * Math.sin(i / 2), y: 0, z: -3 * (i + 1) })));
+  assert.ok(gentle.turnedWhileMoving && gentle.minimumCruise > 2, 'Minor corrections must not trigger braking to a stop');
   const diagonalRoad = {
     layout: {}, botGround: () => 0, isRoadAt: (x, z) => Math.abs(x + z) < 2,
     canPlaceVehicle: () => true, nearbyCover: () => [],
@@ -367,6 +379,25 @@ try {
     const entry = layout.push.entries[1];
     assert.ok(round.advance(entry, layout), 'Passing the gate to the road entry failed on the reported seed');
     assert.equal(round.point.name, 'B');
+    const b = round.point;
+    const commandFleet = new Fleet(regression);
+    const lead = commandFleet.add('xm30', b.x, b.z, 0, true);
+    const offMain = [7, 9, 12, 15, 18].flatMap(radius => Array.from({ length: 12 }, (_, i) => {
+      const angle = i * Math.PI / 6;
+      return { x: b.x + Math.cos(angle) * radius, y: 0, z: b.z + Math.sin(angle) * radius };
+    })).find(point => !regression.isRoadAt(point.x, point.z, 1.55, true)
+      && regression.canPlaceVehicle(point.x, point.z, Math.atan2(b.x - point.x, b.z - point.z), 'xm30', lead.collider.handle, true));
+    assert.ok(offMain, 'PUSH B must provide a legal destination outside the main road');
+    const commandCrew = new Xm30Crew(lead, regression);
+    let resolved;
+    assert.ok(commandCrew.orderMove(offMain, (accepted, point) => { if (accepted) resolved = point; }));
+    for (let i = 0; i < 1200 && commandCrew.moveOrder?.stationedAt === undefined; i++) {
+      combat.time += 1 / 60;
+      commandCrew.stepDriver(combat, 1 / 60);
+    }
+    assert.deepEqual(resolved, offMain);
+    assert.ok(Math.hypot(lead.x - offMain.x, lead.z - offMain.z) < 2, 'PUSH B order did not drive beyond the main road');
+    for (const vehicle of [...commandFleet.vehicles]) commandFleet.remove(vehicle);
     round.step(pushRules.capture, true, false);
     regression.place(round.point.x, round.point.y, round.point.z);
 
@@ -385,7 +416,8 @@ try {
     const testVehicle = fleet.spawnTestVehicle();
     assert.ok(testVehicle?.manualOnly && !testVehicle.gunnerLocked);
     assert.equal(fleet.spawnTestVehicle(), testVehicle, 'Duplicate test vehicle');
-    assert.ok(fleet.vehicles.some(v => v !== testVehicle && v.gunnerLocked), 'Companion vehicle lost its AI gunner');
+    assert.ok(fleet.vehicles.some(v => v !== testVehicle && v.kind === 'xm30' && !v.manuallyDriven && !v.gunnerLocked),
+      'Companion XM30 starts autonomous and permits manual takeover');
     const autoVehicle = fleet.vehicles.find(v => v !== testVehicle);
     const guardCombat = new RangeCombat();
     guardCombat.checkpoint = round;
@@ -421,8 +453,19 @@ try {
     guardCombat.time += .2;
     auto.stepGuns(guardCombat, 1 / 60, false, () => {});
     assert.equal(autoVehicle.crew.filter(gun => gun.target >= 0).length, 1, 'Only one turret should select the last target');
+    autoVehicle.occupied = true;
+    autoVehicle.selectedGun = 0;
+    guardCombat.time += .2;
+    auto.stepGuns(guardCombat, 1 / 60, false, () => {});
+    assert.equal(autoVehicle.crew[0].target, -1, 'selected gun is exclusively controlled by the driver');
+    assert.ok(autoVehicle.crew[1].target >= 0, 'unoccupied turret remains autonomous');
+    autoVehicle.commandControl = true;
+    guardCombat.time += .2;
+    auto.stepGuns(guardCombat, 1 / 60, false, () => {});
+    assert.ok(!autoVehicle.manuallyDriven && autoVehicle.crew.some(gun => gun.target >= 0), 'HOME hands the vehicle back to its crew');
     const crew = new Xm30Crew(testVehicle, regression);
-    testVehicle.occupied = testVehicle.gunnery = true;
+    testVehicle.occupied = true;
+    testVehicle.gunnery = false;
     testVehicle.cameraYaw = testVehicle.yaw;
     testVehicle.cameraPitch = 0;
     for (let i = 0; i < 2; i++) {

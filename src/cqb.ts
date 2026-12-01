@@ -1,7 +1,8 @@
 import type { Block } from './arena';
 import type { CityTerrain } from './city-terrain';
 import type { VehicleKind } from './vehicle-spec';
-import type { StreetProp } from './street-layout';
+import { dressAuthoredAlleys, type StreetProp } from './street-layout';
+import { furnitureBlock, furnitureSizes, type FurnitureInstance } from './building-assets';
 import type { Doorway, InteriorWaypoint } from './building-navigation';
 
 export const cqbSize = { length: 300, width: 100, road: 9 };
@@ -26,11 +27,12 @@ export type Solid = Block & { material: Material; visualOnly?: boolean;
 export type UrbanRect = { x: number; z: number; w: number; d: number };
 export type CitySite = { x: number; y: number; z: number; floors: number; cells: readonly UrbanRect[] };
 export type CityCheckpoint = CitySite & { name: 'A' | 'B' | 'C' | 'D' | 'E' | 'F' };
-export type CityChunk = { x: number; z: number; entry?: 'west' | 'east' | 'north' | 'south' };
+export type CityChunk = { x: number; z: number; entry?: 'west' | 'east' | 'north' | 'south'; entryAlong?: number };
 export type CityWindow = Pick<Block, 'x' | 'z'> & {
   normal: 'x' | 'z'; width: number; thickness: number; sill: number;
 };
 export type UrbanLayout = {
+  townBattle?: 'checkpoint' | 'encounter';
   size: { length: number; width: number; road: number };
   seed?: string;
   worldOrigin?: { x: number; z: number };
@@ -45,6 +47,9 @@ export type UrbanLayout = {
   sites?: readonly CitySite[];
   spawn: { x: number; y: number; z: number };
   terrain?: CityTerrain;
+  plannedGround?: import('./planned-ground').PlannedGround;
+  plannedCampaign?: import('./planned-checkpoint').PlannedCampaign;
+  elimination?: import('./elimination').EliminationLayout;
   packing?: { available: number; occupied: number };
   buildings: readonly (UrbanRect & { material: Material; floors?: readonly number[] })[];
   solids: readonly Solid[];
@@ -156,6 +161,25 @@ export const cqbBlocks: Block[] = [
       depth: crosswise ? 3.25 : 6.95, base: 0, kind: 'rock' };
   }),
 ];
+const testInteriors: FurnitureInstance[] = [];
+for (const [index, building] of cqbBuildings.entries()) {
+  const buildingId = `cqb-${index}`;
+  for (const y of [0, 3, 6.24]) for (const side of [-1, 1]) {
+    const roomId = `${buildingId}|${y}|${side}`;
+    const choices = y > 6
+      ? [['patioSet', -2.5, 2.75], ['pottedPlant', -5.8, 4.95]] as const
+      : [['sofa', -5.3, 3.7], ['coffeeTable', -3.2, 3.9], ['cardboardBoxes', -5.9, 5.4],
+        ['pottedPlant', -2.4, 5.15], ['bookshelf', -7.15, 3.1], ['armchair', 3.9, 4.7]] as const;
+    for (const [kind, dx, dz] of choices) {
+      const [w, d] = furnitureSizes[kind];
+      const item: FurnitureInstance = { id: `${roomId}|${kind}`, buildingId, roomId, kind, w, d,
+        x: building.x + dx, z: building.z + side * dz, y: y + .015, yaw: side < 0 ? 0 : Math.PI, variant: (index + y + side + 1) % 4 | 0 };
+      testInteriors.push(item);
+      const block = furnitureBlock(item);
+      if (block) cqbBlocks.push(block);
+    }
+  }
+}
 for (const side of [-1, 1]) {
   cqbBlocks.push(
     { x: side * 150.5, z: 0, y: 24, width: 1, depth: 102, height: 50, kind: 'boundary' },
@@ -163,9 +187,9 @@ for (const side of [-1, 1]) {
   );
 }
 
-export const testCity: UrbanLayout = {
+export const testCity: UrbanLayout = dressAuthoredAlleys({
   size: cqbSize, spawn: cqbSpawn, buildings: cqbBuildings, solids: cqbSolids, blocks: cqbBlocks, windows: cqbWindows,
-  doorways: cqbDoorways, interiorWaypoints: cqbInteriorWaypoints,
+  doorways: cqbDoorways, interiorWaypoints: cqbInteriorWaypoints, interiors: testInteriors,
   stairs: cqbStairs, wrecks: cqbWrecks, roads: [{ x: 0, z: 0, w: 620, d: cqbSize.road, main: true }], plazas: [], squads: [],
   checkpoints: [{ name: 'A', x: -12, y: 0, z: 30, floors: 2, cells: [{ x: -12, z: 33, w: 19.6, d: 14.6 }] }],
-};
+});

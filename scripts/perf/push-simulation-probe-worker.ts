@@ -93,7 +93,6 @@ async function initialize(settings: Settings, world: { seed: string; environment
     respond(snapshot, [buffer]);
   }
   const advance = () => {
-    arena.beginSimulationStep();
     if (pendingLoadout) {
       combat.setLoadout(pendingLoadout);
       pendingLoadout = undefined;
@@ -140,7 +139,6 @@ async function initialize(settings: Settings, world: { seed: string; environment
       userShots++;
     }
     firePressed = false;
-    arena.finishSimulationStep();
     if (input.sequence !== lastInput) {
       lastInput = input.sequence;
       inputMs = absoluteNow() - input.sentAt;

@@ -1,14 +1,12 @@
 import { BattlefieldHud } from './battlefield-hud';
 import { Fleet, type Transport } from './transport';
-import { Xm30Crew } from './xm30';
-import { DefenseRound } from './defense';
-import { DefenseVisuals } from './defense-visuals';
+import { vehicleGunOrigin, Xm30Crew } from './xm30';
 import { PushMortar } from './push-mortar';
 import { PushGuardFleet } from './push-guard-fleet';
 import { BandageKit } from './bandage-kit';
 import { Grapple } from './grapple';
 import { MortarVisuals } from './mortar-visuals';
-import { checkpointEscortDelay, defenseEquipment, escortVehicle } from './mode-equipment';
+import { checkpointEscortDelay, escortVehicle } from './mode-equipment';
 import { createCqbMap } from './desert-visuals';
 import { MathUtils, Vector3, WebGPUCoordinateSystem } from 'three';
 import { createArena, type Arena } from './arena';
@@ -32,10 +30,10 @@ import { PerformanceHud } from './performance-hud';
 import { BattlefieldAudio } from './battlefield-audio';
 import { bindingLabel, inputCode, type Action } from './bindings';
 import { initialEnvironmentTime } from './environment';
-import { bandage, controls, isUtility, mapNames, optics, stanceMotion, vitality, type Loadout, type MapId, type WeaponId } from './config';
+import { bandage, battlefieldLoadout, controls, isUtility, mapNames, optics, stanceMotion, vitality, type Loadout, type MapId, type WeaponId } from './config';
 import type { Settings } from './settings';
 import { skinAtlas } from './skins';
-import { CityCampaign, CheckpointRound, checkpointTimes } from './checkpoint';
+import { EncounterRound, CityCampaign, CheckpointRound, checkpointTimes } from './checkpoint';
 import { PushRound, pushRules } from './push';
 import { advancePushDistrict, nextPushDistrictToLoad, preparePushDistrictNavigation } from './push-district-simulation';
 import type { UrbanLayout } from './cqb';
@@ -45,6 +43,9 @@ import type { Xm30Request, Xm30Seat } from './shared-xm30';
 import type { SimulationEvent } from './simulation-event';
 import { TacticalVisibility } from './tactical-visibility';
 import { TacticalView } from './tactical-view';
+import { flightObjectiveScreen, flightObserver, isFlightKey, type FlightFrame } from './test-flight';
+import { EliminationRound } from './elimination';
+import { TestAircraftVisual } from './test-aircraft-visual';
 
 const movementActions: readonly MoveAction[] = ['forward', 'left', 'back', 'right'];
 const isMovementAction = (action: Action): action is MoveAction => movementActions.some(move => move === action);
@@ -121,7 +122,7 @@ async function initializeBattlefield(cleanup: (() => void)[], releaseResources: 
   await skinAtlas(settings.skin);
   await progress?.(2, '生成地图和碰撞');
   let chunk: CityChunk = { x: 0, z: 0 };
-  let arena = await createArena(map, seed, chunk);
+  let arena = await createArena(map, seed, chunk, stage => { void progress?.(2, stage); });
   cleanup.push(() => arena.dispose());
   const matchSpawn = match && { ...arena.spawn, x: arena.spawn.x - (match.self.slot % 4) * 1.6,
     z: arena.spawn.z + Math.floor(match.self.slot / 4) * 1.6 };
@@ -135,38 +136,56 @@ async function initializeBattlefield(cleanup: (() => void)[], releaseResources: 
   let workerCrews: Xm30Crew[] = [];
   let workerNetwork: BattlefieldAuthorityFrame['network'];
   const environmentStart = benchmark?.environmentTime ?? initialEnvironmentTime(match ? `${match.code}:${seed}` : undefined);
+  let waitingForAuthority = false;
+  let authorityStage = '启动正式战场模拟线程';
+  let reportAuthorityFailure: ((error: Error) => void) | undefined;
+  const authorityStartup = workerAuthority ? startBattlefieldAuthority(map, seed, settings, environmentStart, cleanup,
+    stage => {
+      authorityStage = stage;
+      if (waitingForAuthority) void progress?.(4, stage);
+    }, error => reportAuthorityFailure?.(error), match && { id: match.self.id, host: match.isHost, slot: match.self.slot }) : undefined;
+  // Rendering and simulation initialize independently. The error is handled when we join below.
+  void authorityStartup?.catch(() => {});
   combat.environmentTime = environmentStart;
   const kit = new BandageKit();
   const grapple = new Grapple();
   cleanup.push(() => combat.disposeNavigation(), () => combat.disposePerception());
   const guest = Boolean(match && !match.isHost);
   combat.replica = guest;
-  combat.setLoadout(settings.loadout);
-  const campaign = map === 'random' ? new CityCampaign(seed) : undefined;
+  combat.setLoadout(battlefieldLoadout(map, settings.loadout));
+  const campaign = map === 'random' && !arena.layout.townBattle ? new CityCampaign(seed, arena.layout.plannedCampaign) : undefined;
   if (arena.layout.checkpoints) combat.checkpoint = map === 'push' ? new PushRound(arena.layout.checkpoints, arena.spawn)
-    : campaign?.round(chunk, arena.layout.checkpoints) ?? new CheckpointRound(arena.layout.checkpoints);
+    : arena.map === 'encounter' ? new EncounterRound(arena.layout.checkpoints)
+        : arena.layout.elimination ? new EliminationRound(arena.layout.checkpoints)
+      : campaign?.round(chunk, arena.layout.checkpoints) ?? new CheckpointRound(arena.layout.checkpoints);
   const frame = new BattlefieldFrame(benchmark?.displayIntervalMs ?? await sampleDisplayInterval());
   const sound = new BattlefieldAudio(() => settings.volume);
   const hud = new BattlefieldHud();
+  const flightHud = document.querySelector<HTMLOutputElement>('#flight-status')!;
+  const flightAim = document.querySelector<HTMLElement>('#flight-aim')!;
+  const flightNose = document.querySelector<HTMLElement>('#flight-nose')!;
+  const flightMarker = new Vector3();
+  const boreHud = document.querySelector<HTMLElement>('#vehicle-bore')!;
+  const boreOrigin = new Vector3(), boreDirection = new Vector3(), borePoint = new Vector3();
+  let flight: FlightFrame | undefined;
+  let flightFocused = false, flightFiring = false;
+  let flightAspect = 0, flightViewFocused = false;
+  let patrol: FlightFrame | undefined;
+  let flightAmmo = 0, airCooldown = 0;
+  let flightPending: number | undefined;
+  let flightMessage = '', flightMessageUntil = 0;
+  const flightInputActive = () => flight !== undefined || flightPending !== undefined;
+  cleanup.push(() => {
+    flightHud.hidden = true;
+    flightAim.hidden = flightNose.hidden = true;
+    boreHud.hidden = true;
+    document.documentElement.classList.remove('battlefield-flight');
+  });
   cleanup.push(() => sound.dispose());
   let fleet = new Fleet(arena);
   combat.setVehicleRoster(fleet.vehicles);
   const simulation = new BattlefieldSimulation();
   let testCrew: Xm30Crew | undefined;
-  let defense: DefenseRound | undefined;
-  let defenseGuard: Xm30Crew | undefined;
-  function startDefense() {
-    defense = new DefenseRound(arena, combat);
-    combat.defenseBlast = defense.blast.bind(defense);
-    combat.defenseCrowdTrace = defense.traceCrowd.bind(defense);
-    const [manual, guard] = [defenseEquipment.playerVehicle, defenseEquipment.guardVehicle]
-      .map(({ kind, x, z, yaw, manualOnly }) => new Xm30Crew(fleet.add(kind, x, z, yaw, manualOnly), arena));
-    testCrew = manual;
-    guard.defenseFireControl = defense.fireControl;
-    guard.extraCannonContacts = (origin, range) => defense!.cannonContacts(origin, range);
-    defenseGuard = guard;
-  }
-  if (map === 'defense') startDefense();
   let testSeat: Xm30Seat | undefined;
   let rideRequest: Xm30Request | undefined;
   const pushGuards = map === 'push' ? new PushGuardFleet() : undefined;
@@ -179,7 +198,7 @@ async function initializeBattlefield(cleanup: (() => void)[], releaseResources: 
     const vehicle = fleet.vehicles.find(v => v.kind === escortVehicle);
     if (vehicle) simulation.escort = new Xm30Crew(vehicle, arena);
   }
-  simulation.escortSpawnAt = campaign ? checkpointEscortDelay : map === 'push' && !simulation.escort ? 0 : undefined;
+  simulation.escortSpawnAt = map === 'random' ? checkpointEscortDelay : map === 'push' && !simulation.escort ? 0 : undefined;
   let storedXm30: { chunk: string; x: number; z: number; yaw: number; hp: number } | undefined;
   let gunnerWarningUntil = 0;
   let skyRate = 1;
@@ -197,10 +216,12 @@ async function initializeBattlefield(cleanup: (() => void)[], releaseResources: 
     for (const { sections } of pushCache.values()) for (const section of sections) section.dispose();
     pushCache.clear();
   });
+  const aircraft = (arena.layout.plannedGround || arena.layout.townBattle === 'checkpoint') && !match && workerAuthority ? new TestAircraftVisual() : undefined;
+  if (aircraft) {
+    rendering.scene.add(aircraft.root);
+    cleanup.push(() => aircraft.dispose());
+  }
   if (map === 'push') await preparePushCache();
-  const defenseVisuals = defense ? await DefenseVisuals.create(arena, rendering.renderer, rendering.modern) : undefined;
-  if (defenseVisuals) cleanup.push(() => defenseVisuals.dispose());
-  if (defenseVisuals) rendering.scene.add(defenseVisuals.root);
   const pushMortar = map === 'push' ? new PushMortar(arena) : undefined;
   const pushMortarVisuals = pushMortar ? new MortarVisuals(pushMortar.mortars.map(mortar => mortar.position)) : undefined;
   if (pushMortarVisuals) {
@@ -218,12 +239,14 @@ async function initializeBattlefield(cleanup: (() => void)[], releaseResources: 
   cleanup.push(() => diagnostics.dispose());
   const mapPanel = document.querySelector<HTMLElement>('#desert-map')!;
   const mapCanvas = document.querySelector<HTMLCanvasElement>('#map-view')!;
-  const cityMap = (layout: NonNullable<typeof arena.layout>) => createCqbMap(mapCanvas, layout, () => combat.checkpoint);
+  const cityMap = (layout: NonNullable<typeof arena.layout>) => createCqbMap(mapCanvas, layout,
+    () => combat.checkpoint, Boolean(arena.layout.plannedGround?.fixedRegion) || map === 'cityplan');
   let drawMap = cityMap(arena.layout);
   await rendering.setSkin(settings.skin);
   let player = new Player(arena, settings);
   const battlefieldInput = new BattlefieldInput();
   function applyInput(command: BattlefieldCommand) {
+    if (command.kind === 'loadout') command = { ...command, loadout: battlefieldLoadout(map, command.loadout) };
     if (authority) {
       const sequence = authority.command(command);
       if (command.kind === 'look') latestLook = sequence;
@@ -231,10 +254,10 @@ async function initializeBattlefield(cleanup: (() => void)[], releaseResources: 
     }
     battlefieldInput.apply(player, combat, grapple, command);
   }
-  if (campaign || map === 'push' || defense) player.bodyYaw = player.yaw = cityEntryYaw;
+  if (campaign || map === 'push' || arena.layout.townBattle) player.bodyYaw = player.yaw = cityEntryYaw;
   await progress?.(4, '准备班组和导航');
   if (!guest && !workerAuthority) {
-    if (!defense) combat.seedCitySquads(arena);
+    combat.seedCitySquads(arena);
     if (arena.layout && map !== 'push') combat.prepareNavigation(arena);
   }
   if (benchmark) {
@@ -244,15 +267,15 @@ async function initializeBattlefield(cleanup: (() => void)[], releaseResources: 
       if (combat.targets.length !== 80) throw new Error(`Expected 80 benchmark bots, got ${combat.targets.length}`);
     }
     combat.health.damage = () => {};
-    // City benchmarks have a fixed roster. Defense keeps its normal horde and casualties.
-    if (!defense) for (const bot of combat.targets) bot.health.damage = () => {};
+    // City benchmarks have a fixed roster.
+    for (const bot of combat.targets) bot.health.damage = () => {};
   }
   await rendering.prepareCharacters(guest || workerAuthority ? map === 'cqb' ? 16 : map === 'push' ? 40 : 96 : combat.targets.length);
   await progress?.(4, '预热远景角色、灯光和战斗特效');
   await rendering.prepareEffects();
   const squadMenu = document.querySelector<HTMLElement>('#squad-menu')!;
   const testVehicleStatus = squadMenu.querySelector<HTMLElement>('#xm30-test-status')!;
-  squadMenu.querySelectorAll<HTMLElement>('[data-bot-debug]').forEach(item => { item.hidden = Boolean(match || defense); });
+  squadMenu.querySelectorAll<HTMLElement>('[data-bot-debug]').forEach(item => { item.hidden = Boolean(match || map === 'encounter'); });
   squadMenu.querySelector<HTMLElement>('#xm30-test-option')!.hidden = Boolean(match && !match.isHost);
   testVehicleStatus.hidden = true;
   const scoreboard = document.querySelector<HTMLElement>('#scoreboard')!;
@@ -311,10 +334,11 @@ async function initializeBattlefield(cleanup: (() => void)[], releaseResources: 
     }
   }
   const mapLabel = document.querySelector<HTMLElement>('#map-label')!;
-  const mapTitle = `${mapNames[map]} · ${Math.round(arena.layout.size.length)} × ${Math.round(arena.layout.size.width)} m`;
+  const { minX, maxX, minZ, maxZ } = arena.playBounds;
+  const mapTitle = `${mapNames[map]} · ${Math.round(maxX - minX)} × ${Math.round(maxZ - minZ)} m`;
   mapLabel.textContent = mapTitle;
   const seedLabel = document.querySelector<HTMLElement>('#seed-label')!;
-  seedLabel.hidden = map === 'cqb' || Boolean(defense);
+  seedLabel.hidden = map === 'cqb';
   if (map !== 'cqb') seedLabel.textContent = `种子 ${seed}`;
   let active = false;
   const tactical = new TacticalView(canvas, settings, (unit, point, request, building) => {
@@ -332,6 +356,7 @@ async function initializeBattlefield(cleanup: (() => void)[], releaseResources: 
 
   function leaveTactical(resume: boolean) {
     tactical.leave();
+    if (fleet.occupied) fleet.occupied.commandControl = false;
     rendering.setTacticalPaths(false);
     authority?.setBotDebug(rendering.botDebugEnabled);
     authority?.command({ kind: 'tacticalObserver' });
@@ -381,7 +406,7 @@ async function initializeBattlefield(cleanup: (() => void)[], releaseResources: 
   const spreadSample = { angle: Math.random() * Math.PI * 2, radius: Math.sqrt(Math.random()) };
   function shotPose(anchor?: Vector3) {
     const spec = combat.rifle.spec;
-    const spread = spreadSample.radius * (spec.baseSpread + combat.rifle.spread);
+    const spread = spreadSample.radius * (spec.baseSpread + combat.rifle.spread) * (player.aiming ? 1 : 2);
     const spreadX = Math.cos(spreadSample.angle) * spread * spec.horizontalSpreadRatio;
     const spreadY = Math.sin(spreadSample.angle) * spread;
     if (anchor) rendering.unobstructedShotPose(player, anchor, muzzle, sightOrigin, direction, spreadX, spreadY);
@@ -412,6 +437,7 @@ async function initializeBattlefield(cleanup: (() => void)[], releaseResources: 
   const botHurtSound = sound.botInjury.bind(sound);
 
   function clearInput() {
+    flightFiring = false;
     applyInput({ kind: 'clearInput' });
     predictedShot = undefined;
     spectatorKeys.clear();
@@ -451,20 +477,18 @@ async function initializeBattlefield(cleanup: (() => void)[], releaseResources: 
     testCrew = undefined;
     testSeat = rideRequest = undefined;
     storedXm30 = undefined;
-    simulation.escortSpawnAt = campaign ? checkpointEscortDelay : undefined;
+    simulation.escortSpawnAt = map === 'random' ? checkpointEscortDelay : undefined;
     if (!match) arena.randomizeSpawn();
     fleet.reset();
     player.reset();
-    if (defense) {
-      startDefense();
-      player.bodyYaw = player.yaw = cityEntryYaw;
-    }
     if (arena.layout.checkpoints) {
       combat.checkpoint = map === 'push' ? new PushRound(arena.layout.checkpoints, arena.layout.push!.entries[0])
-        : campaign?.round(chunk, arena.layout.checkpoints) ?? new CheckpointRound(arena.layout.checkpoints);
+        : arena.map === 'encounter' ? new EncounterRound(arena.layout.checkpoints)
+        : arena.layout.elimination ? new EliminationRound(arena.layout.checkpoints)
+          : campaign?.round(chunk, arena.layout.checkpoints) ?? new CheckpointRound(arena.layout.checkpoints);
       if (campaign) player.bodyYaw = player.yaw = cityEntryYaw;
     }
-    if (!guest && !defense) combat.seedCitySquads(arena);
+    if (!guest) combat.seedCitySquads(arena);
     if (map === 'push') {
       arena.setSpawn(arena.layout.push!.entries[0]);
       const vehicle = fleet.vehicles.find(v => v.kind === escortVehicle); if (vehicle) simulation.escort = new Xm30Crew(vehicle, arena);
@@ -565,6 +589,11 @@ async function initializeBattlefield(cleanup: (() => void)[], releaseResources: 
     const plan = { ...layout, push: { ...data, previews: [] }, solids: [], blocks: [], buildings: [],
       architecture: [], interiors: [], sites: [], stairs: [], windows: [], streetProps: [] };
     const indices = data.entries.map((_, index) => index).filter(index => !data.loaded.includes(index));
+    if (!indices.length && layout.plannedGround?.fixedRegion) {
+      rendering.preparePushOcclusion(-1, layout.solids);
+      if (!workerAuthority) preparePushDistrictNavigation(arena, combat, []);
+      return;
+    }
     const concurrency = Math.min(indices.length, Math.max(1, Math.min(3, (navigator.hardwareConcurrency || 2) - 1)));
     let next = 0, completed = 0;
     const prepare = async () => {
@@ -677,21 +706,16 @@ async function initializeBattlefield(cleanup: (() => void)[], releaseResources: 
   }
 
   function updateCheckpoint() {
-    if (defense) {
-      checkpointHud.hidden = false;
-      checkpointMarker.hidden = true;
-      const left = Math.ceil(defense.remaining(combat.time));
-      const timer = `${Math.floor(left / 60)}:${String(left % 60).padStart(2, '0')}`;
-      const status = defense.startedAt === undefined ? '尸潮接近中 · 进入 1 km 后开始计时'
-        : left > 0 ? `坚守 ${timer}` : '防守胜利';
-      const ammo = defense.mortars.map(mortar => mortar.ammo).join(' / ');
-      const text = `${status} · 近战个体 ${defense.nearby} · 尸群 ${defense.reserves} · 击杀 ${defense.kills} · 迫击炮 ${ammo} 发`;
-      if (checkpointHud.textContent !== text) checkpointHud.textContent = text;
-      return;
-    }
     const round = combat.checkpoint;
     checkpointHud.hidden = !round;
     checkpointMarker.hidden = true;
+    if (round instanceof EncounterRound) {
+      const seconds = Math.ceil(round.timeLeft);
+      const result = round.outcome === 'friendly' ? '胜利' : round.outcome === 'hostile' ? '失败' : '平局';
+      checkpointHud.textContent = '遭遇战 · ' + (round.outcome ? result : Math.floor(seconds / 60) + ':' + String(seconds % 60).padStart(2, '0'))
+        + ' · 友军 ' + round.friendly + ' / 敌军 ' + round.hostile;
+      return;
+    }
     if (!round) return;
     const point = round.point;
     const position = arena.position;
@@ -709,7 +733,7 @@ async function initializeBattlefield(cleanup: (() => void)[], releaseResources: 
       if (advanced !== undefined) chunk = { x: advanced, z: 0 };
       const current = round.point!;
       const waitingForExit = round.stageSecured && !data.loaded.includes(round.index + 1);
-      label = round.won ? '推进与固守 · 六个街区已完成 · 任务胜利'
+      label = round.won ? '沿街推进 · 六个街区已完成 · 任务胜利'
         : round.stageSecured ? `${current.name} 点已固守 · 友军接防 · ${waitingForExit
           ? pushLoadError === round.index + 1 ? '下一街区载入失败，正在重试' : '下一街区准备中'
           : `前往 ${round.nextPoint?.name} 点`}`
@@ -717,7 +741,9 @@ async function initializeBattlefield(cleanup: (() => void)[], releaseResources: 
         : `${current.name} 点 · 推进 ${round.index + 1}/${pushRules.stages} · 占领 ${Math.floor(round.progress)}/${pushRules.capture} 秒 · 距中心 ${Math.round(Math.hypot(position.x - current.x, position.z - current.z))} / ${pushRules.captureRadius} 米`;
       markerLabel = round.stageSecured ? `前往 ${round.nextPoint?.name}` : current.name;
       destination = round.won || waitingForExit ? undefined
-        : round.stageSecured ? { ...round.nextPoint!, y: 3 } : { x: current.x, y: current.y + 3, z: current.z };
+        : round.stageSecured ? { ...round.nextPoint!, y: round.nextPoint!.y + 3 } : { x: current.x, y: current.y + 3, z: current.z };
+      if (flight && active && !round.won && waitingForExit && round.nextPoint)
+        destination = { ...round.nextPoint, y: round.nextPoint.y + 3 };
     } else if (point) {
       const meters = Math.round(Math.hypot(position.x - point.x, position.z - point.z));
       label = round.phase === 'defend' ? `防守 ${Math.ceil(round.timeLeft)} 秒`
@@ -726,10 +752,11 @@ async function initializeBattlefield(cleanup: (() => void)[], releaseResources: 
     } else if (campaign) {
       campaign.clear(chunk);
       const dx = campaign.goal.x - chunk.x * 500, dz = campaign.goal.z - chunk.z * 500;
-      const distance = Math.hypot(dx - position.x, dz - position.z);
       const inGoalChunk = dx === 0 && dz === 0;
+      const arrival = arena.layout.plannedCampaign?.arrival ?? { x: dx, z: dz, y: arena.botGround(dx, dz) };
+      const distance = Math.hypot(arrival.x - position.x, arrival.z - position.z);
       if (!authority && !respawnAt && inGoalChunk && distance < 10) campaign.won = true;
-      if (inGoalChunk && !campaign.won) destination = { x: dx, z: dz, y: arena.botGround(dx, dz) + 2 };
+      if (inGoalChunk && !campaign.won) destination = { ...arrival, y: arrival.y + 2 };
       const compass = ['北', '东北', '东', '东南', '南', '西南', '西', '西北'];
       const heading = compass[(Math.round(Math.atan2(dx - position.x, position.z - dz) / (Math.PI / 4)) + 8) % 8];
       label = campaign.won ? '任务完成 · 已抵达最终目标'
@@ -741,14 +768,28 @@ async function initializeBattlefield(cleanup: (() => void)[], releaseResources: 
         return;
       }
     }
-    else label = 'A 点 · 已固守';
+    else label = round instanceof EliminationRound ? '歼灭 · A 点已占领 · 任务胜利' : 'A 点 · 已固守';
     if (checkpointHud.textContent !== label) checkpointHud.textContent = label;
     if (!destination || !mapPanel.hidden) return;
-    marker.set(destination.x, destination.y, destination.z).project(rendering.camera);
-    const nearClip = rendering.camera.coordinateSystem === WebGPUCoordinateSystem ? 0 : -1;
-    if (Math.abs(marker.x) > .94 || Math.abs(marker.y) > .87 || marker.z < nearClip || marker.z > 1) return;
+    const camera = rendering.camera;
+    marker.set(destination.x, destination.y, destination.z);
+    let bearing = '';
+    if (flight && active) {
+      const meters = marker.distanceTo(camera.position);
+      const distance = meters >= 1000 ? (meters / 1000).toFixed(1) + ' km' : Math.round(meters) + ' m';
+      markerLabel += ' · ' + distance;
+      marker.applyMatrix4(camera.matrixWorldInverse);
+      const screen = flightObjectiveScreen(marker.x, marker.y, marker.z,
+        camera.projectionMatrix.elements[0], camera.projectionMatrix.elements[5]);
+      bearing = screen.bearing ? screen.bearing + ' ' : '';
+      marker.set(screen.x, screen.y, 0);
+    } else {
+      marker.project(camera);
+      const nearClip = camera.coordinateSystem === WebGPUCoordinateSystem ? 0 : -1;
+      if (Math.abs(marker.x) > .94 || Math.abs(marker.y) > .87 || marker.z < nearClip || marker.z > 1) return;
+    }
     checkpointMarker.hidden = false;
-    checkpointMarker.textContent = markerLabel;
+    if (checkpointMarker.textContent !== bearing + markerLabel) checkpointMarker.textContent = bearing + markerLabel;
     checkpointMarker.style.left = `${50 + marker.x * 50}%`;
     checkpointMarker.style.top = `${50 - marker.y * 50}%`;
   }
@@ -757,7 +798,7 @@ async function initializeBattlefield(cleanup: (() => void)[], releaseResources: 
     kit.use = undefined;
     grapple.detach();
     if (respawnAt) return;
-    respawnAt = performance.now() + 15_000;
+    respawnAt = map === 'encounter' ? Infinity : performance.now() + 15_000;
     spectator.position.copy(rendering.camera.position);
     spectator.yaw = player.yaw;
     spectator.pitch = player.pitch;
@@ -772,7 +813,7 @@ async function initializeBattlefield(cleanup: (() => void)[], releaseResources: 
     respawnAt = 0;
     spectatorKeys.clear();
     resetPlayerLife(arena, player, combat, map === 'cqb' ? matchSpawn : undefined,
-      campaign || map === 'push' || defense ? cityEntryYaw : undefined);
+      campaign || map === 'push' || arena.layout.townBattle ? cityEntryYaw : undefined);
     simulationInput.tossGrenade = false;
     simulationInput.fireHeld = simulationInput.firePressed = false;
   }
@@ -787,7 +828,7 @@ async function initializeBattlefield(cleanup: (() => void)[], releaseResources: 
   }
 
   function canChangeLoadout() {
-    if (respawnAt) return true;
+    if (respawnAt) return map !== 'encounter';
     if (fleet.occupied || combat.grenadeArmed) return false;
     const spawn = (map === 'cqb' ? matchSpawn : undefined) ?? combat.playerRespawn(arena);
     return Math.hypot(arena.position.x - spawn.x, arena.position.y - spawn.y, arena.position.z - spawn.z) <= 10;
@@ -937,6 +978,7 @@ async function initializeBattlefield(cleanup: (() => void)[], releaseResources: 
 
   function enterTactical(keepPointer = false) {
     clearInput();
+    if (fleet.occupied) fleet.occupied.commandControl = true;
     mapPanel.hidden = true;
     tactical.enter(arena.position, player.yaw);
     tacticalObserverAt = 0;
@@ -949,6 +991,22 @@ async function initializeBattlefield(cleanup: (() => void)[], releaseResources: 
   }
 
   window.addEventListener('keydown', event => {
+    if (active && aircraft && authority && event.code === 'F6' && !tactical.active && mapPanel.hidden) {
+      event.preventDefault();
+      if (!event.repeat && flightPending === undefined && (flight || !respawnAt && !fleet.occupied && !grapple.climbing)) {
+        clearInput();
+        flightPending = authority.command({ kind: 'flightToggle' });
+      }
+      return;
+    }
+    if (flightInputActive() && event.code !== 'F3') {
+      if (active && event.code === 'Escape') { releasePointer(); return; }
+      if (active) event.preventDefault();
+      if (active && !event.repeat && isFlightKey(event.code)) authority?.command({ kind: 'flightKey', code: event.code, down: true });
+      if (active && !event.repeat && (event.code === 'Space' || event.code === 'ControlLeft' || event.code === 'ControlRight'))
+        authority?.command({ kind: 'flightRelease', release: event.code === 'Space' ? 'bomb' : 'rocket' });
+      return;
+    }
     if (active && event.code === 'Home' && !event.altKey && !event.metaKey && !event.ctrlKey) {
       event.preventDefault();
       if (event.repeat || restoringTacticalPointer) return;
@@ -1005,7 +1063,7 @@ async function initializeBattlefield(cleanup: (() => void)[], releaseResources: 
     if (active && !squadMenu.hidden && !event.ctrlKey && !event.altKey && !event.metaKey && /^Digit[1-5]$/.test(event.code)) {
       event.preventDefault();
       if (event.repeat) return;
-      if (!match && !defense) {
+      if (!match && map !== 'encounter') {
         const count = event.code === 'Digit3' ? 5 : 1;
         if (authority) {
           if (event.code === 'Digit1' || event.code === 'Digit3') authority.command({ kind: 'squads', team: 'friendly', count });
@@ -1017,7 +1075,7 @@ async function initializeBattlefield(cleanup: (() => void)[], releaseResources: 
           if (event.code === 'Digit4') combat.clearBots();
         }
       }
-      if (event.code === 'Digit5' && (!match || match.isHost) && !respawnAt && !loading && !fleet.occupied) {
+      if (map !== 'encounter' && event.code === 'Digit5' && (!match || match.isHost) && !respawnAt && !loading && !fleet.occupied) {
         if (authority) {
           authority.command({ kind: 'spawnVehicle' });
           testVehicleStatus.hidden = false;
@@ -1077,7 +1135,7 @@ async function initializeBattlefield(cleanup: (() => void)[], releaseResources: 
         authority?.run(mapPanel.hidden);
       } else if (mapPanel.hidden && !respawnAt) {
         if (authority) { authority.command({ kind: 'ride' }); return; }
-        const ride = fleet.occupied ?? fleet.nearest(player, Boolean(match));
+        const ride = fleet.occupied ?? fleet.nearest(player, Boolean(match && !match.isHost));
         ride?.toggle(player);
         combat.setPlayerVehicle(fleet.occupied);
         simulationInput.fireHeld = simulationInput.firePressed = false;
@@ -1127,7 +1185,7 @@ async function initializeBattlefield(cleanup: (() => void)[], releaseResources: 
       }
       return;
     }
-    if (fleet.occupied && active && action && !isMovementAction(action) && !(defense && action === 'mark')) return;
+    if (fleet.occupied && active && action && !isMovementAction(action)) return;
     if (active && !event.repeat && action === 'sprint') applyInput({ kind: 'sprint' });
     if (active && action === 'view' && !event.repeat) applyInput({ kind: 'view' });
     if (active && action === 'mark' && !event.repeat) {
@@ -1137,7 +1195,6 @@ async function initializeBattlefield(cleanup: (() => void)[], releaseResources: 
         rendering.camera.getWorldDirection(sightLine);
       }
       if (authority) authority.command({ kind: 'mark', ray: { origin: sightOrigin, direction: sightLine } });
-      else if (defense) defense.mark(sightOrigin, sightLine, rendering.camera.far);
       else combat.markEnemy(arena, sightOrigin, sightLine, rendering.camera.far);
     }
     if (active && combat.armed && action === 'fireMode' && !event.repeat && combat.rifle.spec.selectable) {
@@ -1160,6 +1217,10 @@ async function initializeBattlefield(cleanup: (() => void)[], releaseResources: 
     }
   }, { capture: true, signal });
   window.addEventListener('keyup', event => {
+    if (flightInputActive()) {
+      if (isFlightKey(event.code)) authority?.command({ kind: 'flightKey', code: event.code, down: false });
+      return;
+    }
     if (event.code === 'Home' && homePressed) {
       event.preventDefault();
       homePressed = false;
@@ -1197,6 +1258,13 @@ async function initializeBattlefield(cleanup: (() => void)[], releaseResources: 
     for (const action of movementActions) if (settings.bindings[action] === code) applyInput({ kind: 'move', action, down: false });
   }, { capture: true, signal });
   document.addEventListener('mousemove', event => {
+    if (flightInputActive()) {
+      if (active && mapPanel.hidden && (event.movementX || event.movementY))
+        authority?.command({ kind: 'flightLook',
+          dx: event.movementX * 2 / Math.max(1, canvas.clientWidth),
+          dy: event.movementY * 2 / Math.max(1, canvas.clientHeight) });
+      return;
+    }
     if (tactical.active) { tactical.motion(event); return; }
     if (restoringTacticalPointer) return;
     if (!active || !mapPanel.hidden) return;
@@ -1220,6 +1288,7 @@ async function initializeBattlefield(cleanup: (() => void)[], releaseResources: 
   }, { signal });
   canvas.addEventListener('pointerleave', () => tactical.pointerAway(), { signal });
   window.addEventListener('wheel', event => {
+    if (flightInputActive()) { event.preventDefault(); return; }
     if (tactical.active) { tactical.wheel(event); return; }
     if (restoringTacticalPointer) return;
     if (active && !scoreboard.hidden) {
@@ -1230,10 +1299,10 @@ async function initializeBattlefield(cleanup: (() => void)[], releaseResources: 
     if (!active || respawnAt || !mapPanel.hidden || event.deltaY === 0) return;
     event.preventDefault();
     if (fleet.occupied) {
-      if (!fleet.occupied.gunnerLocked) {
-        const slot = 1 - fleet.occupied.selectedGun;
-        if (authority) authority.command({ kind: 'gun', slot });
-        else fleet.occupied.selectedGun = slot;
+      if (fleet.occupied.gunnery && !fleet.occupied.gunnerLocked) {
+        const factor = event.deltaY < 0 ? 1.35 : 1 / 1.35;
+        if (authority) authority.command({ kind: 'gunZoom', factor });
+        else fleet.occupied.scopePower = MathUtils.clamp(fleet.occupied.scopePower * factor, 2, 32);
       }
       return;
     }
@@ -1243,6 +1312,17 @@ async function initializeBattlefield(cleanup: (() => void)[], releaseResources: 
     simulationInput.fireHeld = simulationInput.firePressed = false;
   }, { passive: false, signal });
   document.addEventListener('mousedown', event => {
+    if (flightInputActive()) {
+      if (active && event.button === 0) {
+        flightFiring = true;
+        authority?.command({ kind: 'flightFire', down: true });
+      }
+      if (active && flight && event.button === 2) {
+        event.preventDefault();
+        flightFocused = !flightFocused;
+      }
+      return;
+    }
     if (tactical.active) { tactical.down(event, rendering.camera, arena, fleet.vehicles); return; }
     if (restoringTacticalPointer) return;
     if (!active || respawnAt || !mapPanel.hidden) return;
@@ -1253,7 +1333,7 @@ async function initializeBattlefield(cleanup: (() => void)[], releaseResources: 
         else if (authority) authority.command({ kind: 'gunner', active: true });
         else ride.gunnery = true;
       }
-      if (event.button === 0 && ride.gunnery && !ride.gunnerLocked) {
+      if (event.button === 0 && !ride.gunnerLocked) {
         if (authority) authority.command({ kind: 'fire', down: true });
         else simulationInput.fireHeld = true;
       }
@@ -1277,6 +1357,12 @@ async function initializeBattlefield(cleanup: (() => void)[], releaseResources: 
       }
       return;
     }
+    if (event.button === 0 && combat.armed && combat.rifle.id === 'designator') {
+      event.preventDefault();
+      rendering.aimRay(player, sightOrigin, sightLine);
+      authority?.command({ kind: 'airDesignate', ray: { origin: sightOrigin, direction: sightLine } });
+      return;
+    }
     if (event.button === 0 && combat.armed && combat.rifle.id === 'grapple') {
       event.preventDefault();
       rendering.camera.getWorldDirection(sightLine);
@@ -1292,7 +1378,7 @@ async function initializeBattlefield(cleanup: (() => void)[], releaseResources: 
     } else if (event.button === 0 && combat.rifle.id === 'm67') {
       event.preventDefault();
       applyInput({ kind: 'primeGrenade' });
-    } else if (event.button === 0 && (player.aiming || combat.rifle.id === 'repair')) {
+    } else if (event.button === 0 && (player.canFire || combat.rifle.id === 'repair')) {
       event.preventDefault();
       if (authority) {
         rendering.updateCamera(player, combat, 0, scope);
@@ -1305,6 +1391,13 @@ async function initializeBattlefield(cleanup: (() => void)[], releaseResources: 
   }, { signal });
   document.addEventListener('auxclick', event => { if (active && event.button === 1) event.preventDefault(); }, { signal });
   document.addEventListener('mouseup', event => {
+    if (flightInputActive()) {
+      if (event.button === 0) {
+        flightFiring = false;
+        authority?.command({ kind: 'flightFire', down: false });
+      }
+      return;
+    }
     if (tactical.active || restoringTacticalPointer) {
       if (event.button === 1) tactical.endDrag();
       return;
@@ -1340,7 +1433,7 @@ async function initializeBattlefield(cleanup: (() => void)[], releaseResources: 
   });
   const benchmarkYaw = player.yaw;
   const benchmarkInitial = benchmark && { player: { ...arena.spawn }, yaw: benchmarkYaw,
-    horde: defense?.reserves, bots: combat.targets.map(bot => ({
+    bots: combat.targets.map(bot => ({
     id: bot.botId, x: bot.x, y: bot.y, z: bot.z, yaw: bot.yaw, team: bot.cqb.team, squad: bot.cqb.squadId,
   })) };
   let benchmarkFrameId = 0;
@@ -1363,6 +1456,8 @@ async function initializeBattlefield(cleanup: (() => void)[], releaseResources: 
   const workerEffectPoint = new Vector3();
   function applyWorkerEffect({ effect }: AuthorityEvent) {
     switch (effect.kind) {
+      case 'airReport': if (!flightInputActive()) sound.airReport(audioPosition.copy(effect.position), Boolean(effect.ambient)); break;
+      case 'jetPass': if (!flightInputActive()) sound.jetPass(audioPosition.copy(effect.position)); break;
       case 'tacticalMove': tactical.result(effect.request, effect.point); return;
       case 'shot': {
         const position = workerEffectPoint.copy(effect.position);
@@ -1386,7 +1481,8 @@ async function initializeBattlefield(cleanup: (() => void)[], releaseResources: 
       case 'empty': if (!tactical.active) sound.empty(); break;
       case 'death':
         predictedShot = undefined;
-        spectator.position.copy(rendering.camera.position);
+        if (flight) spectator.position.set(arena.position.x, arena.position.y + 2.2, arena.position.z);
+        else spectator.position.copy(rendering.camera.position);
         spectator.yaw = player.yaw;
         spectator.pitch = player.pitch;
         break;
@@ -1395,7 +1491,21 @@ async function initializeBattlefield(cleanup: (() => void)[], releaseResources: 
   }
 
   function applyWorkerFrame(state: BattlefieldAuthorityFrame) {
-    applyBattlefieldAuthority(state, { arena, combat, player, fleet, kit, grapple, mortar: pushMortar, defense }, !tactical.active && state.lastInput < latestLook);
+    if (flight && !state.flight && state.flightExit && state.flightExit !== 'return') {
+      flightMessage = state.flightExit === 'collision' ? '飞机触地或撞到障碍物 · 已返回地面角色'
+        : '已抵达飞行区域边界 · 已返回地面角色';
+      flightMessageUntil = performance.now() + 3500;
+    }
+    if (!state.flight) {
+      flightFocused = flightFiring = false;
+      flightAspect = 0;
+    }
+    flight = state.flight;
+    patrol = state.airPatrol;
+    flightAmmo = state.flightAmmo;
+    airCooldown = state.airCooldown;
+    if (flightPending !== undefined && state.lastInput >= flightPending) flightPending = undefined;
+    applyBattlefieldAuthority(state, { arena, combat, player, fleet, kit, grapple, mortar: pushMortar }, !tactical.active && state.lastInput < latestLook);
     if (state.push) workerDistricts = state.push.preparing === undefined ? state.push.loaded : [...state.push.loaded, state.push.preparing];
     workerNetwork = state.network;
     if (workerNetwork) {
@@ -1418,19 +1528,20 @@ async function initializeBattlefield(cleanup: (() => void)[], releaseResources: 
     }
     simulation.escort = crewOf(state.vehicles.find(vehicle => vehicle.escort)?.id);
     testCrew = crewOf(state.vehicles.find(vehicle => vehicle.test)?.id);
-    defenseGuard = crewOf(state.vehicles.find(vehicle => vehicle.defense)?.id);
   }
 
-  if (workerAuthority) {
-    await progress?.(4, '启动正式战场模拟线程');
-    authority = await startBattlefieldAuthority(map, seed, settings, environmentStart, cleanup,
-      stage => { void progress?.(4, stage); }, error => {
-        console.error(error);
-        enter.disabled = true;
-        releasePointer();
-        renderLog.mark(error.message);
-        status.textContent = `${error.message.replace(/\s+/g, ' ').slice(0, 240)}。请返回主菜单重新加载。`;
-      }, match && { id: match.self.id, host: match.isHost, slot: match.self.slot });
+  if (authorityStartup) {
+    waitingForAuthority = true;
+    await progress?.(4, authorityStage);
+    authority = await authorityStartup;
+    waitingForAuthority = false;
+    reportAuthorityFailure = error => {
+      console.error(error);
+      enter.disabled = true;
+      releasePointer();
+      renderLog.mark(error.message);
+      status.textContent = `${error.message.replace(/\s+/g, ' ').slice(0, 240)}。请返回主菜单重新加载。`;
+    };
     authority.command({ kind: 'playerName', name: combat.playerName });
     authority.consume(applyWorkerFrame, applyWorkerEffect);
     if (authority.failure) throw authority.failure;
@@ -1457,7 +1568,7 @@ async function initializeBattlefield(cleanup: (() => void)[], releaseResources: 
   if (rendering.modern) {
     await progress?.(4, '预热出生视角和渲染资源');
     rendering.draw(combat, 0, 0, arena, undefined, false, false, false);
-    if (authority || simulationProbe && !benchmark?.manualInput) await rendering.waitForInitialGpuWork();
+    if (simulationProbe && !benchmark?.manualInput) await rendering.waitForInitialGpuWork();
   }
   frame.resetClock();
   setFpsVisible();
@@ -1571,7 +1682,7 @@ async function initializeBattlefield(cleanup: (() => void)[], releaseResources: 
       if (!guest && frame.stepReady) combat.beginBotNavigationFrame(renderLog.recording);
       while (frame.stepReady) {
         simulationSteps++;
-        simulation.step({ arena, player, combat, fleet, grapple, kit, guest, skyRate, defense, defenseGuard,
+        simulation.step({ arena, player, combat, fleet, grapple, kit, guest, skyRate,
           pushGuards, pushMortar, pushObserver: rendering.camera.position, testCrew,
           externalTestDriver: Boolean(match && (!match.isHost || testSeat)) }, simulationInput, simulationEffects, simulationProfile);
         frame.finishStep();
@@ -1591,8 +1702,67 @@ async function initializeBattlefield(cleanup: (() => void)[], releaseResources: 
     const cameraStart = measured ? performance.now() : 0;
     const predictedRecoil = predictedShot ? predictedShot.recoil * MathUtils.clamp(1 - (now - predictedShot.start) / 45, 0, 1) : 0;
     if (tactical.active) tactical.updateCamera(arena, dt);
-    rendering.updateCamera(player, combat, dt, scope, alpha, tactical.active ? tactical.pose : respawnAt ? spectator : undefined, predictedRecoil);
+    if (flight) {
+      const aspect = canvas.clientWidth / Math.max(1, canvas.clientHeight);
+      if (aspect !== flightAspect || flightFocused !== flightViewFocused) {
+        flightAspect = aspect;
+        flightViewFocused = flightFocused;
+        authority?.command({ kind: 'flightView', aspect, focus: flightFocused });
+      }
+    }
+    const aircraftCamera = aircraft?.update(flight ?? patrol, arena.layout.worldOrigin ?? { x: 0, z: 0 }, alpha, dt, flightFocused);
+    const flightCamera = flight ? aircraftCamera : undefined;
+    rendering.setFlightVelocity(flight ? flightObserver(flight, controls.fixedStep) : undefined);
+    document.documentElement.classList.toggle('battlefield-flight', flight !== undefined);
+    flightHud.hidden = !active || !aircraft || !mapPanel.hidden || tactical.active;
+    if (!flightHud.hidden) {
+      const text = flight ? `A-10 · ${Math.round(flight.speed * 3.6)} km/h · 高度 ${Math.round(flight.pose.y)} m · 离地 ${Math.round(flight.clearance)} m · 油门 ${Math.round(flight.throttle * 100)}% · 机炮 ${flightAmmo}\n鼠标 航向 · W/S 油门 · A/D 滚转 · Q/E 偏航 · 右键 3.5× 聚焦 · 空格/Ctrl 挂载 · F6 返回`
+        : now < flightMessageUntil ? flightMessage : combat.rifle.id === 'designator'
+          ? airCooldown ? `空中支援冷却 · ${Math.ceil(airCooldown)} 秒` : '左键指示目标 · F6 接管飞机'
+          : 'F6 · A-10 飞行测试';
+      if (flightHud.textContent !== text) flightHud.textContent = text;
+    }
+    rendering.updateCamera(player, combat, dt, scope, alpha,
+      flightCamera ?? (tactical.active ? tactical.pose : respawnAt ? spectator : undefined), predictedRecoil);
+    flightAim.hidden = flightNose.hidden = true;
+    if (flight?.aim && aircraft && !flightHud.hidden) {
+      const camera = rendering.camera;
+      camera.updateMatrixWorld();
+      const place = (element: HTMLElement, yaw: number, pitch: number) => {
+        const level = Math.cos(pitch);
+        flightMarker.set(-Math.sin(yaw) * level, Math.sin(pitch), -Math.cos(yaw) * level)
+          .transformDirection(camera.matrixWorldInverse);
+        flightMarker.z = Math.min(-.12, flightMarker.z);
+        flightMarker.applyMatrix4(camera.projectionMatrix);
+        element.style.left = `${50 + 50 * MathUtils.clamp(flightMarker.x, -.94, .94)}%`;
+        element.style.top = `${50 - 50 * MathUtils.clamp(flightMarker.y, -.92, .92)}%`;
+        element.hidden = false;
+      };
+      flightAim.style.left = `${50 + 50 * flight.aim.x}%`;
+      flightAim.style.top = `${50 - 50 * flight.aim.y}%`;
+      flightAim.hidden = false;
+      const nose = flightMarker.set(0, 0, -1).applyQuaternion(aircraft.root.quaternion);
+      place(flightNose, Math.atan2(-nose.x, -nose.z), Math.atan2(nose.y, Math.hypot(nose.x, nose.z)));
+    }
+    const mounted = fleet.occupied;
+    boreHud.hidden = true;
+    if (active && mounted && !mounted.gunnerLocked && !mounted.gunnery && !tactical.active && mapPanel.hidden) {
+      const index = mounted.selectedGun;
+      const gun = mounted.crew[index];
+      const yaw = gun.yaw + gun.recoilYaw, pitch = gun.pitch + gun.recoil;
+      boreDirection.set(-Math.sin(yaw) * Math.cos(pitch), Math.sin(pitch), -Math.cos(yaw) * Math.cos(pitch));
+      vehicleGunOrigin(mounted, index, boreOrigin).addScaledVector(boreDirection, index ? 1.2 : 2.7);
+      const depth = arena.shotDistance(boreOrigin, boreDirection, 650, mounted.collider.handle) ?? 650;
+      rendering.camera.updateMatrixWorld();
+      borePoint.copy(boreOrigin).addScaledVector(boreDirection, depth).project(rendering.camera);
+      if (Math.abs(borePoint.x) < 1 && Math.abs(borePoint.y) < 1 && borePoint.z > -1 && borePoint.z < 1) {
+        boreHud.hidden = false;
+        boreHud.style.left = `${(borePoint.x + 1) * 50}%`;
+        boreHud.style.top = `${(1 - borePoint.y) * 50}%`;
+      }
+    }
     sound.listen(rendering.camera);
+    sound.aircraft(flight?.throttle, Boolean(flight && flightFiring && flightAmmo > 0));
     if (tactical.active) {
       rendering.camera.updateMatrixWorld();
       tacticalVisibility.update(arena, combat.targets, fleet.vehicles, now, combat.health.hp > 0
@@ -1605,17 +1775,19 @@ async function initializeBattlefield(cleanup: (() => void)[], releaseResources: 
         Boolean(authority && (!match || match.isHost)), Boolean(authority),
         { position: arena.position, name: username || "玩家", hp: combat.health.hp, maxHp: combat.health.maxHp,
           shield: combat.health.shield, maxShield: combat.health.maxShield }, tacticalVisibility.visibleSquads);
-      rendering.setTacticalVisibility(tacticalVisibility.visible);
+      rendering.setTacticalVisibility(tacticalVisibility.visibleSquads);
       rendering.setTacticalSelection(tactical.debugSelection(now));
-      if (map === 'push' && authority && now >= tacticalObserverAt) {
+      if ((map === 'push' || map === 'cityplan' || map === 'elimination') && authority && now >= tacticalObserverAt) {
         tacticalObserverAt = now + 200;
-        const { x, y, z } = tactical.observationPoint;
-        authority.command({ kind: 'tacticalObserver', point: { x, y, z } });
+        const { x, y, z } = map === 'push' ? tactical.observationPoint : tactical.groundObservation(arena);
+        const camera = tactical.pose.position;
+        authority.command({ kind: 'tacticalObserver', point: { x, y, z },
+          camera: { x: camera.x, y: camera.y, z: camera.z } });
       }
     }
-    if (authority && !tactical.active && !respawnAt && mapPanel.hidden) publishWorkerAim();
+    if (authority && !tactical.active && !flightInputActive() && !respawnAt && mapPanel.hidden) publishWorkerAim();
     const cameraAndAnimationMs = measured ? performance.now() - cameraStart : 0;
-    if (active && mapPanel.hidden && !fleet.occupied && combat.armed && combat.rifle.id === 'm67' && player.aiming) {
+    if (active && !flightInputActive() && mapPanel.hidden && !fleet.occupied && combat.armed && combat.rifle.id === 'm67' && player.aiming) {
       if (now >= grenadePreviewAt) {
         grenadeDirection.set(-Math.sin(player.yaw) * Math.cos(player.pitch), Math.sin(player.pitch),
           -Math.cos(player.yaw) * Math.cos(player.pitch));
@@ -1626,7 +1798,13 @@ async function initializeBattlefield(cleanup: (() => void)[], releaseResources: 
       grenadePreviewAt = 0;
       rendering.setGrenadePreview();
     }
-    if (active && combat.armed && mapPanel.hidden && !fleet.occupied && rendering.upperAccessoryEnabled(combat.rifle.id) && settings.attachments[combat.rifle.id]?.laser) {
+    if (active && aircraft && !flightInputActive() && combat.armed && combat.rifle.id === 'designator'
+      && mapPanel.hidden && !fleet.occupied && !tactical.active && player.aiming) {
+      rendering.aimRay(player, sightOrigin, sightLine);
+      rendering.barrelRay(muzzle, laserDirection);
+      const range = arena.shotDistance(sightOrigin, sightLine, combat.rifle.spec.range);
+      rendering.setPlayerLaser(muzzle, laserEnd.copy(sightOrigin).addScaledVector(sightLine, range ?? combat.rifle.spec.range));
+    } else if (active && !flightInputActive() && combat.armed && mapPanel.hidden && !fleet.occupied && rendering.upperAccessoryEnabled(combat.rifle.id) && settings.attachments[combat.rifle.id]?.laser) {
       if (player.canAim) {
         shotPose();
         combat.shotDirection(arena, sightOrigin, direction, muzzle, laserDirection);
@@ -1635,7 +1813,7 @@ async function initializeBattlefield(cleanup: (() => void)[], releaseResources: 
       const stop = combat.sightDistance(arena, muzzle, laserDirection, range) ?? range;
       rendering.setPlayerLaser(muzzle, laserEnd.copy(muzzle).addScaledVector(laserDirection, stop));
     } else rendering.setPlayerLaser();
-    if (active && combat.armed && mapPanel.hidden && !fleet.occupied && rendering.upperAccessoryEnabled(combat.rifle.id) && settings.attachments[combat.rifle.id]?.flashlight) {
+    if (active && !flightInputActive() && combat.armed && mapPanel.hidden && !fleet.occupied && rendering.upperAccessoryEnabled(combat.rifle.id) && settings.attachments[combat.rifle.id]?.flashlight) {
       rendering.barrelRay(muzzle, laserDirection);
       rendering.setFlashlight(muzzle, laserDirection);
     } else rendering.setFlashlight();
@@ -1644,7 +1822,11 @@ async function initializeBattlefield(cleanup: (() => void)[], releaseResources: 
     hud.updateKillFeed(combat, active && mapPanel.hidden);
     const vehicle = fleet.occupied;
     sound.updateVehicles(arena, fleet, vehicle, simulation.escort?.vehicle, tactical.active);
-    if (!mapPanel.hidden) drawMap(arena.position.x, arena.position.z, vehicle?.yaw ?? player.yaw);
+    if (!mapPanel.hidden) {
+      const origin = arena.layout.worldOrigin;
+      if (flight && origin) drawMap(flight.pose.x - origin.x, flight.pose.z - origin.z, flight.pose.yaw, true);
+      else drawMap(arena.position.x, arena.position.z, vehicle?.yaw ?? player.yaw);
+    }
     hud.update({ arena, player, combat, fleet, rendering, settings, kit, grapple, now, active,
       visible: active && mapPanel.hidden, scope, magnification, viewportHeight: canvas.clientHeight, respawnAt,
       gunnerWarningUntil, inMatch: Boolean(match), reservedVehicle: testSeat ? testCrew?.vehicle : undefined,
@@ -1654,6 +1836,8 @@ async function initializeBattlefield(cleanup: (() => void)[], releaseResources: 
       rendering, combat, arena, log: renderLog, now, dt, active, chunk, skyRate,
       simulationFrameMs, simulationSteps, botStepMs: simulationProfile?.bots ?? 0, projectileMs: simulationProfile?.projectiles ?? 0, stats, fpsHud, performanceHud,
       interpolationOverride: authority || simulationProbe ? alpha : undefined, simulationProbe: workerTick ?? simulationProbe?.snapshot(),
+      flight: renderLog.recording && flight ? { speed: flight.speed, clearance: flight.clearance,
+        focused: flightFocused, firing: flightFiring, ammo: flightAmmo } : undefined,
       benchmark: benchmarkId === undefined ? undefined : { id: benchmarkId, cameraAndAnimationMs,
         playerPosition: [arena.position.x, arena.position.y, arena.position.z],
         aliveBots: combat.targets.filter(bot => bot.health.hp > 0).length },
@@ -1668,9 +1852,7 @@ async function initializeBattlefield(cleanup: (() => void)[], releaseResources: 
           const visiblePlayers = map === 'random' ? match.players.filter(peer => peer.pose?.chunkX === chunk.x && peer.pose?.chunkZ === chunk.z) : match.players;
           rendering.drawMatchPlayers(testSeat ? visiblePlayers.filter(peer => peer.id !== testSeat?.player) : visiblePlayers, dt, combat.time, map);
         }
-        if (defense) defenseVisuals?.update(defense, rendering.camera, arena.position, combat.time, tactical.active ? tacticalVisibility : undefined);
         if (pushMortar) pushMortarVisuals?.update(pushMortar.mortars, pushMortar.shells, combat.time);
-        if (defense) return [testCrew, defenseGuard].filter((crew): crew is Xm30Crew => Boolean(crew && !crew.vehicle.destroyed));
         if (authority) return workerCrews;
         if (pushGuards) return [...(simulation.escort ? [simulation.escort] : []), ...pushGuards.crews];
         return simulation.escort;

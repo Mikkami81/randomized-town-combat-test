@@ -17,6 +17,10 @@
     </div>
     <div class="hud"><span id="fps-indicator" hidden></span><strong>掩体实验场</strong><span id="map-label"></span><span id="seed-label" hidden></span><span id="checkpoint" hidden role="status"></span></div>
     <span id="checkpoint-marker" hidden aria-hidden="true"></span>
+    <output id="flight-status" hidden></output>
+    <div id="flight-aim" aria-hidden="true" hidden><svg viewBox="0 0 26 26"><path d="M13 2 24 22H2Z"/></svg></div>
+    <div id="flight-nose" aria-hidden="true" hidden><i></i></div>
+    <span id="vehicle-bore" hidden aria-hidden="true"></span>
     <ol id="kill-feed" aria-label="击杀记录" hidden></ol>
     <div id="reticle" aria-hidden="true" hidden><i></i><i></i><i></i><i></i></div>
     <div id="cover-state" hidden></div>
@@ -106,13 +110,22 @@
         </nav>
       </section>
       <section class="panel map-page" id="map-menu" aria-labelledby="map-title" hidden>
-        <header class="page-head"><h1 id="map-title">选择地图</h1><button class="quiet" id="map-back" type="button">返回</button></header>
+        <header class="page-head"><h1 id="map-title">单人游戏</h1><button class="quiet" id="map-back" type="button">返回</button></header>
         <div class="map-grid" id="map-options"></div>
         <label id="map-seed-row" hidden>地图种子
           <input id="map-seed" type="text" maxlength="64" placeholder="留空随机生成" autocomplete="off" spellcheck="false">
         </label>
         <p id="map-status" role="status" hidden></p>
         <button id="load-map" class="primary-action" type="button" disabled>加载地图</button>
+        <button id="test-maps" class="quiet test-maps-link" type="button">测试地图</button>
+      </section>
+      <section class="panel map-page" id="test-map-menu" aria-labelledby="test-map-title" hidden>
+        <header class="page-head"><h1 id="test-map-title">测试地图</h1><button class="quiet" id="test-map-back" type="button">返回</button></header>
+        <div class="map-grid">
+          <button id="test-map-cqb" class="map-card" type="button"><strong>沙城CQB</strong><span class="map-description">固定沙城地图，在街巷和建筑内测试近距离步兵交战。</span></button>
+          <button id="test-map-cityplan" class="map-card" type="button"><strong>河畔飞机测试</strong><span class="map-description">在河畔城区测试 A-10 飞行。进入游戏后按 F6 起飞。</span></button>
+        </div>
+        <p id="test-map-status" role="status" hidden></p>
       </section>
       <section class="panel loading-page" id="loading-menu" aria-labelledby="loading-title" hidden>
         <h1 id="loading-title">正在加载地图</h1>
@@ -194,6 +207,8 @@
             <label>2× 瞄具灵敏度 <output id="scopeAim2-value"></output><input name="scopeAim2" type="range" min="0.05" max="1.5" step="0.01"></label>
             <label>4× 瞄具灵敏度 <output id="scopeAim4-value"></output><input name="scopeAim4" type="range" min="0.05" max="1.5" step="0.01"></label>
             <label>8× 瞄具灵敏度 <output id="scopeAim-value"></output><input name="scopeAim" type="range" min="0.05" max="1.5" step="0.01"></label>
+            <label>飞机鼠标灵敏度 <output id="flightSensitivity-value"></output><input name="flightSensitivity" type="range" min="0.25" max="2" step="0.05"></label>
+            <label>飞行教官响应速度 <output id="flightInstructor-value"></output><input name="flightInstructor" type="range" min="0.5" max="1.5" step="0.05"></label>
             <label class="check"><input name="invert" type="checkbox"> 反转垂直视角</label>
             <label class="check"><input name="tacticalEdgeScroll" type="checkbox"> RTT 屏幕边缘滚动</label>
           </fieldset>

@@ -1,12 +1,18 @@
 import { MathUtils, Vector3 } from 'three';
 import type { Arena, Block } from './arena';
-import { controls, coverMotion } from './config';
+import { controls, coverMotion, stanceMotion } from './config';
+import { exposedCoverThreat } from './cover-safety';
 
 type Axis = 'x' | 'z';
 const bodyMargin = .40;
 const wallOffset = controls.radius + coverMotion.gap;
 const seamTolerance = .14;
 export const coverLevel = (height: number) => height < 1.25 ? 'low' : height < 1.62 ? 'medium' : 'high';
+export function tacticalCoverHeight(height: number) {
+  const level = coverLevel(height);
+  if (level === 'low') return .94;
+  return stanceMotion[level === 'medium' ? 'kneeling' : 'standing'].aimHeight + .24;
+}
 const faces = [
   ['x', -1], ['x', 1], ['z', -1], ['z', 1],
 ] as const;
@@ -45,7 +51,7 @@ function blockFace(block: Block, normal: Axis, sign: Face['sign'], y: number): F
     min, max, innerMin: min + bodyMargin, innerMax: max - bodyMargin, height, facing, along: 0 };
 }
 
-function findFace(arena: Arena, reach: number, approachYaw?: number, protectedFrom?: VaultPoint, tacticalBlocks?: readonly Block[]) {
+function findFace(arena: Arena, reach: number, approachYaw?: number, threats: readonly VaultPoint[] = [], tacticalBlocks?: readonly Block[]) {
   let closest: Face | undefined;
   let distance = reach;
   const { position } = arena;
@@ -57,17 +63,12 @@ function findFace(arena: Arena, reach: number, approachYaw?: number, protectedFr
       face.along = MathUtils.clamp(position[face.tangent], face.innerMin, face.innerMax);
       const travel = Math.hypot(position[normal] - face.plane, position[face.tangent] - face.along);
       if (travel > distance) continue;
-      if (protectedFrom || tacticalBlocks) {
+      if (threats.length || tacticalBlocks) {
         const hide = { x: position.x, y: position.y, z: position.z };
         hide[face.normal] = face.plane;
         hide[face.tangent] = face.along;
         if (!arena.botSegment(position, hide, false, true)) continue;
-        if (protectedFrom) {
-          hide.y += .8;
-          const direction = new Vector3().subVectors(protectedFrom, hide);
-          const span = direction.length();
-          if (span < 1 || arena.shotDistance(hide, direction.multiplyScalar(1 / span), span - .1) === null) continue;
-        }
+        if (exposedCoverThreat(arena, hide, tacticalCoverHeight(face.height), threats)) continue;
       }
       distance = travel;
       closest = face;
@@ -136,15 +137,24 @@ export class Cover {
 
   attachNearby(reach = coverMotion.reach, approachYaw?: number, protectedFrom?: VaultPoint) {
     if (this.face || this.approach) return;
-    this.approach = findFace(this.arena, reach, approachYaw, protectedFrom);
+    this.approach = findFace(this.arena, reach, approachYaw, protectedFrom ? [protectedFrom] : []);
     this.approachReach = protectedFrom ? reach : coverMotion.landingReach;
     this.approachTime = 0;
   }
 
-  attachTactical(reach: number, block?: Block, threat?: VaultPoint) {
+  exposedTo(threats: readonly VaultPoint[]) {
+    const face = this.face ?? this.approach;
+    if (!face) return false;
+    const point = { ...this.arena.position };
+    point[face.normal] = face.plane;
+    point[face.tangent] = face.along;
+    return Boolean(exposedCoverThreat(this.arena, point, tacticalCoverHeight(face.height), threats));
+  }
+
+  attachTactical(reach: number, block?: Block, threats: readonly VaultPoint[] = []) {
     if (this.face || this.approach) return;
     const { position } = this.arena;
-    this.approach = findFace(this.arena, reach, undefined, threat,
+    this.approach = findFace(this.arena, reach, undefined, threats,
       block ? [block] : this.arena.nearbyCover(position.x, position.z, reach));
     this.approachReach = reach;
     this.approachTime = 0;

@@ -1,6 +1,7 @@
 import { BoxGeometry, CanvasTexture, Frustum, Group, MathUtils, Matrix4, Mesh, MeshStandardMaterial, PlaneGeometry, PointLight, Sphere, SRGBColorSpace, Vector3, type PerspectiveCamera } from 'three';
 import type { BuildingInstance, FurnitureInstance, FurnitureKind } from './building-assets';
 import { texturedBatch, type Surface, type UrbanMaterials } from './urban-materials';
+import { StaticGeometryGroup } from './static-geometry-group';
 
 type Part = { x: number; y: number; z: number; w: number; h: number; d: number; material: Surface };
 const box = new BoxGeometry(1, 1, 1);
@@ -94,6 +95,28 @@ export function furnitureParts(kind: FurnitureKind, variant: number) {
       add(.46, .37, -.2, .5, .7, .7); add(-.25, .79, -.16, .34, .02, .26, 'ceramic');
       add(-.2, .44, .38, .43, .07, .42, cloth); add(-.2, .85, .57, .43, .42, .055, 'timber');
       for (const s of [-1, 1]) add(-.2 + s * .16, .22, .38, .05, .44, .32, 'darkMetal'); break;
+    case 'cardboardBoxes':
+      add(0, .18, 0, .74, .36, .59, 'timber');
+      add(-.13, .51, .025, .45, .30, .43, 'sandstone');
+      add(-.13, .659, .025, .053, .009, .43, 'mortar');
+      add(.12, .22, .296, .18, .10, .008, 'ceramic');
+      break;
+    case 'pottedPlant':
+      add(0, .15, 0, .37, .30, .36, variant % 2 ? 'ceramic' : 'adobe');
+      add(0, .305, 0, .33, .018, .32, 'mortar');
+      add(0, .46, 0, .04, .30, .046, 'timber');
+      for (const x of [-.13, .13]) for (const z of [-.12, .12])
+        add(x, .49 + .09 * Number(x > 0), z, .17, .12, .13, 'greenPaint');
+      add(0, .645, 0, .16, .14, .14, 'greenPaint');
+      break;
+    case 'patioSet':
+      add(0, .73, 0, .75, .055, .62); legs(.69, .56, .7, 'darkMetal');
+      for (const x of [-.67, .67]) {
+        add(x, .43, 0, .42, .06, .45, cloth);
+        for (const dx of [-.15, .15]) add(x + dx, .21, 0, .04, .42, .41, 'darkMetal');
+        add(x + Math.sign(x) * .18, .66, 0, .055, .4, .44, cloth);
+      }
+      break;
     case 'rug':
       add(0, .009, 0, 2.2, .018, 1.55, cloth);
       for (const s of [-1, 1]) add(s * .97, .019, 0, .08, .006, 1.35, 'tile');
@@ -105,20 +128,33 @@ export function furnitureParts(kind: FurnitureKind, variant: number) {
 }
 
 export class InteriorVisuals {
-  addLightSources(props: readonly FurnitureInstance[]) { this.emitters.push(...props.filter(p => p.kind === 'ceilingLamp')); }
-  readonly root = new Group();
+  readonly root = new StaticGeometryGroup();
+  readonly lightRoot = new StaticGeometryGroup();
   private readonly chunks: { root: Group; center: Vector3; radius: number }[] = [];
   private readonly frustum = new Frustum();
   private readonly projection = new Matrix4();
   private readonly lights = Array.from({ length: 4 }, () => new PointLight(0xffd9a2, 0, 9, 2));
   private readonly lightSources: (FurnitureInstance | undefined)[] = Array(4);
-  private readonly emitters: FurnitureInstance[];
+  private readonly emitters = new Map<string, FurnitureInstance[]>();
   private readonly signs: MeshStandardMaterial[] = [];
   private readonly sphere = new Sphere();
 
-  constructor(props: readonly FurnitureInstance[], materials: UrbanMaterials, origin: { x: number; z: number }, buildings: readonly BuildingInstance[] = []) {
-    this.emitters = props.filter(p => p.kind === 'ceilingLamp');
-    if (this.emitters.length) this.root.add(...this.lights);
+  addLightSources(props: readonly FurnitureInstance[]) {
+    for (const prop of props) {
+      if (prop.kind !== 'ceilingLamp') continue;
+      const key = `${Math.floor(prop.x / 16)}:${Math.floor(prop.z / 16)}`;
+      const bucket = this.emitters.get(key);
+      if (bucket) bucket.push(prop);
+      else this.emitters.set(key, [prop]);
+    }
+  }
+
+  constructor(props: readonly FurnitureInstance[], materials: UrbanMaterials, origin: { x: number; z: number },
+    buildings: readonly BuildingInstance[] = [], ownsLights = true) {
+    if (ownsLights) {
+      this.addLightSources(props);
+      this.lightRoot.addDynamic(...this.lights);
+    }
     const signMaterials = new Map<string, MeshStandardMaterial>();
     for (const building of buildings) {
       const label = ({ police: 'POLICE', government: 'MUNICIPAL OFFICE', mall: 'MARKET HALL', mosque: 'MOSQUE' } as Record<string, string>)[building.use];
@@ -167,12 +203,25 @@ export class InteriorVisuals {
   }
 
   update(camera: PerspectiveCamera, daylight: number, dt: number) {
-    this.frustum.setFromProjectionMatrix(this.projection.multiplyMatrices(camera.projectionMatrix, camera.matrixWorldInverse), camera.coordinateSystem, camera.reversedDepth);
-    for (const chunk of this.chunks) chunk.root.visible = Math.hypot(camera.position.x - chunk.center.x, camera.position.z - chunk.center.z)
-      < (chunk.root.visible ? 85 : 78) && this.frustum.intersectsSphere(this.sphere.set(chunk.center, chunk.radius));
-    const nearest = this.emitters.filter(p => Math.hypot(p.x - camera.position.x, p.y - camera.position.y, p.z - camera.position.z) < 16)
-      .sort((a, b) => Math.hypot(a.x - camera.position.x, a.z - camera.position.z) - Math.hypot(b.x - camera.position.x, b.z - camera.position.z));
-    const selected = nearest.slice(0, 4);
+    const { x, y, z } = camera.position;
+    if (this.root.visible) {
+      this.frustum.setFromProjectionMatrix(this.projection.multiplyMatrices(camera.projectionMatrix, camera.matrixWorldInverse), camera.coordinateSystem, camera.reversedDepth);
+      for (const chunk of this.chunks) chunk.root.visible = Math.hypot(x - chunk.center.x, z - chunk.center.z)
+        < (chunk.root.visible ? 85 : 78) && this.frustum.intersectsSphere(this.sphere.set(chunk.center, chunk.radius));
+    }
+    if (!this.lightRoot.children.length) return;
+    const night = Math.max(0, 1 - daylight * 2.6);
+    const nearest: { prop: FurnitureInstance; distance: number }[] = [];
+    if (this.root.visible && night > .001) {
+      for (let ix = Math.floor(x / 16) - 1; ix <= Math.floor(x / 16) + 1; ix++)
+        for (let iz = Math.floor(z / 16) - 1; iz <= Math.floor(z / 16) + 1; iz++)
+          for (const prop of this.emitters.get(`${ix}:${iz}`) ?? []) {
+            const distance = (prop.x - x) ** 2 + (prop.y - y) ** 2 + (prop.z - z) ** 2;
+            if (distance < 16 ** 2) nearest.push({ prop, distance });
+          }
+    }
+    nearest.sort((a, b) => a.distance - b.distance);
+    const selected = nearest.slice(0, this.lights.length).map(entry => entry.prop);
     this.lights.forEach((light, i) => {
       let emitter = this.lightSources[i];
       if ((!emitter || !selected.includes(emitter)) && light.intensity < .05) {
@@ -180,7 +229,7 @@ export class InteriorVisuals {
         this.lightSources[i] = emitter;
         if (emitter) light.position.set(emitter.x, emitter.y - .15, emitter.z);
       }
-      light.intensity = MathUtils.damp(light.intensity, emitter && selected.includes(emitter) ? 4 * (1 - daylight * .85) : 0, 6, dt);
+      light.intensity = MathUtils.damp(light.intensity, emitter && selected.includes(emitter) ? 4 * night : 0, 6, dt);
     });
   }
 
@@ -188,5 +237,6 @@ export class InteriorVisuals {
     this.root.traverse(object => { if (object instanceof Mesh) object.geometry.dispose(); });
     for (const material of this.signs) { material.map?.dispose(); material.dispose(); }
     this.root.removeFromParent();
+    this.lightRoot.removeFromParent();
   }
 }

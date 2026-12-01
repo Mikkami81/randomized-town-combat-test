@@ -1,6 +1,7 @@
 import { citySeed } from './city-terrain';
 import type { CityCheckpoint, CityChunk, CitySite } from './cqb';
 import type { NavPoint } from './cqb-navigation';
+import type { PlannedCampaign } from './planned-checkpoint';
 
 export const checkpointTimes = { capture: 30, defend: 120, retake: 180 };
 export type CheckpointPhase = 'capture' | 'defend' | 'retake' | 'clear';
@@ -63,13 +64,34 @@ export class CheckpointRound {
   }
 }
 
+export class EncounterRound extends CheckpointRound {
+  override timeLeft = 600;
+  friendly = 0;
+  hostile = 0;
+  outcome?: 'friendly' | 'hostile' | 'draw';
+
+  stepSurvivors(dt: number, friendly: number, hostile: number) {
+    if (this.outcome) return;
+    this.friendly = friendly;
+    this.hostile = hostile;
+    this.timeLeft = Math.max(0, this.timeLeft - dt);
+    if (friendly && hostile && this.timeLeft > 1e-6) return;
+    this.outcome = friendly === hostile ? 'draw' : friendly > hostile ? 'friendly' : 'hostile';
+    this.phase = 'clear';
+  }
+}
+
 export class CityCampaign {
   private readonly conquered = new Set<string>();
   private readonly locations = new Map<string, readonly CityCheckpoint[]>();
   readonly goal: NavPoint;
   won = false;
 
-  constructor(seed: string) {
+  constructor(seed: string, private readonly planned?: PlannedCampaign) {
+    if (planned) {
+      this.goal = { x: planned.goal.x * 500, y: 0, z: planned.goal.z * 500 };
+      return;
+    }
     const hash = citySeed(`goal|${seed}`) >>> 0;
     const angle = hash / 0x100000000 * Math.PI * 2;
     const distance = 3000 + (hash % 1001);
@@ -91,9 +113,12 @@ export class CityCampaign {
 
   nextChunk(chunk: CityChunk, position: NavPoint): CityChunk | undefined {
     if (this.won) return;
-    if (position.x > 249.55) return { x: chunk.x + 1, z: chunk.z, entry: 'west' };
-    if (position.x < -249.55) return { x: chunk.x - 1, z: chunk.z, entry: 'east' };
-    if (position.z > 249.55) return { x: chunk.x, z: chunk.z + 1, entry: 'north' };
-    if (position.z < -249.55) return { x: chunk.x, z: chunk.z - 1, entry: 'south' };
+    const candidate: CityChunk | undefined = position.x > 249.55 ? { x: chunk.x + 1, z: chunk.z, entry: 'west' }
+      : position.x < -249.55 ? { x: chunk.x - 1, z: chunk.z, entry: 'east' }
+      : position.z > 249.55 ? { x: chunk.x, z: chunk.z + 1, entry: 'north' }
+      : position.z < -249.55 ? { x: chunk.x, z: chunk.z - 1, entry: 'south' } : undefined;
+    if (!candidate || this.planned && !this.planned.districts.some(tile => tile.x === candidate.x && tile.z === candidate.z)) return;
+    if (this.planned) candidate.entryAlong = candidate.x === chunk.x ? position.x : position.z;
+    return candidate;
   }
 }

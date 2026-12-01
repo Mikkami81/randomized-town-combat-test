@@ -66,7 +66,7 @@ export class BattlefieldHud {
       const victim = document.createElement('span');
       killer.className = entry.source;
       killer.textContent = entry.killer;
-      weapon.textContent = entry.weapon ? battleWeapons[entry.weapon].label : '重生';
+      weapon.textContent = entry.weaponLabel ?? (entry.weapon ? battleWeapons[entry.weapon].label : '重生');
       victim.className = entry.team;
       victim.textContent = entry.victim;
       row.append(killer, '　', weapon, '　', victim);
@@ -121,11 +121,12 @@ export class BattlefieldHud {
     lifeHud.hidden = !visible || (!respawnAt && !canChangeLoadout());
     if (!lifeHud.hidden) {
       const key = bindingLabel(settings.bindings.loadout);
-      lifeHud.textContent = respawnAt ? `阵亡 · ${now < respawnAt ? `${Math.ceil((respawnAt - now) / 1000)} 秒后重生` : '正在准备重生点'} · ${key} 换装`
+      lifeHud.textContent = respawnAt === Infinity ? '阵亡 · 旁观至本局结束' : respawnAt ? `阵亡 · ${now < respawnAt ? `${Math.ceil((respawnAt - now) / 1000)} 秒后重生` : '正在准备重生点'} · ${key} 换装`
         : `${key} 换装`;
     }
-    reticle.hidden = !active || Boolean(respawnAt) || !combat.armed || combat.rifle.id === 'm67' || !player.canAim
-      || (player.atEyeView && combat.rifle.id !== 'repair') || scopeOpacity > 0.65;
+    reticle.hidden = !active || Boolean(respawnAt) || Boolean(fleet.occupied) || !combat.armed
+      || combat.rifle.id === 'm67' || !player.canFire || (player.atEyeView && player.aiming && combat.rifle.id !== 'repair')
+      || scopeOpacity > 0.65;
     coverHud.hidden = !active || Boolean(respawnAt) || (!player.cover.attached && player.stance === 'standing');
     const stance = { standing: '', kneeling: '跪姿', prone: '卧姿', seated: '坐姿' }[player.stance];
     const cover = player.cover.attached && player.canAim ? '掩体内瞄准'

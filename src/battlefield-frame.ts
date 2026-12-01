@@ -86,6 +86,7 @@ export class BattlefieldFrame {
     now: number; dt: number; active: boolean; chunk: CityChunk; skyRate: number;
     simulationFrameMs: number; simulationSteps: number; botStepMs: number; projectileMs: number;
     interpolationOverride?: number; simulationProbe?: object;
+    flight?: { speed: number; clearance: number; focused: boolean; firing: boolean; ammo: number };
     stats: HTMLElement; fpsHud: HTMLElement; performanceHud: PerformanceHud;
     benchmark?: { id: number; cameraAndAnimationMs: number; playerPosition: number[]; aliveBots: number };
     beforeDraw: () => Parameters<Rendering['draw']>[4]; afterDraw: () => void; afterBudget: () => void;
@@ -138,8 +139,10 @@ export class BattlefieldFrame {
       const callbackEnd = performance.now();
       const callbackMs = callbackEnd - this.startedAt;
       log.add({ ...capture, scheduling: this.budget.snapshot(), simulationDetail,
-        ...(benchmark && { frameId: benchmark.id, rafAtMs: now, callbackStartMs: this.startedAt, callbackEndMs: callbackEnd,
-          callbackMs, cameraAndAnimationMs: benchmark.cameraAndAnimationMs, playerPosition: benchmark.playerPosition,
+        flight: options.flight, effects: { projectiles: combat.projectiles.length, blasts: combat.blasts.length },
+        rafAtMs: now, callbackStartMs: this.startedAt, callbackEndMs: callbackEnd, callbackMs,
+        ...(benchmark && { frameId: benchmark.id,
+          cameraAndAnimationMs: benchmark.cameraAndAnimationMs, playerPosition: benchmark.playerPosition,
           aliveBots: benchmark.aliveBots, tailMs: callbackEnd - renderEnd,
           unattributedMs: Math.max(0, callbackMs - simulationFrameMs - capture.renderMs - benchmark.cameraAndAnimationMs) }),
       });

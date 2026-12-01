@@ -4,6 +4,8 @@ import { battlefieldAuthorityVersion, type AuthorityEvent, type AuthorityRequest
 import { controls } from './config';
 
 const stepMs = controls.fixedStep * 1000;
+const maxCatchupMs = 100;
+const batchBudgetMs = 12;
 const buffers = Array.from({ length: 3 }, () => new ArrayBuffer(128 * authorityBotStride * Float64Array.BYTES_PER_ELEMENT));
 const commands: { sequence: number; command: AuthorityCommand }[] = [];
 const events: AuthorityEvent[] = [];
@@ -83,7 +85,7 @@ function step() {
     const began = performance.now();
     let steps = 0;
     if (began >= next) world.beginBatch();
-    while (performance.now() >= next && steps < 3) {
+    while (performance.now() >= next && steps < 3 && (!steps || performance.now() - began < batchBudgetMs)) {
       consumeCommands();
       world.advance();
       next += stepMs;
@@ -103,6 +105,8 @@ function step() {
     flushEvents();
     if (steps && !travelling) {
       const now = performance.now();
+      // A pause or an overloaded tick must not pin the worker in an unbounded catch-up loop.
+      next = Math.max(next, now - maxCatchupMs);
       const backlog = Math.max(0, Math.floor((now - next) / stepMs) + 1);
       publish(backlog, now - began);
       publishDebug(now);

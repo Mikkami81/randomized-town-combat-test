@@ -1,13 +1,20 @@
 import RAPIER from '@dimforge/rapier3d-compat';
-import { controls, view, type MapId, type Stance } from './config';
+import { controls, plannedCityPrefix, townBattlePrefix, view, type MapId, type Stance } from './config';
 import { testCity, type CityChunk } from './cqb';
 import { cityGround, cityTerrainMesh } from './city-terrain';
 import { vehicleSpecs, type VehicleKind } from './vehicle-spec';
 import { roadLookupFor } from './road-index';
 import { coverCellSize, coverNeighborhoods } from './cover-neighborhood';
 import type { UrbanLayout } from './cqb';
-import { createDefenseMap } from './defense-map';
 import { DoorwayIndex, markCoverSlots, type CoverSlot, type Doorway } from './building-navigation';
+import { bridgeHeight, bridgeMesh, plannedBridgeSpans } from './city-bridge';
+import { clipPlannedRoad, inWorldBounds, samplePlannedHeight } from './city-plan';
+import { cityCollisionTiles } from './city-collision-tiles';
+import { fixedRegionSeed, loadFixedRegion } from './fixed-region';
+import { RegionalSurface } from './regional-surface';
+import { regionalBuildings, regionalFineSize, regionalWorldEdge, type RegionalBuilding } from './regional-world';
+import { fixedStreetLights } from './regional-night';
+import { cityStreetLamps, streetAssetSizes } from './street-layout';
 
 export interface Block {
   x: number;
@@ -32,14 +39,74 @@ const boxFaceIndices = [
   0, 2, 3, 0, 3, 1, 4, 5, 7, 4, 7, 6,
 ];
 
-export async function createArena(map: MapId = 'cqb', seed = '', chunk: CityChunk = { x: 0, z: 0 }) {
-  const layout = map === 'push' ? (await import('./push-map')).createPushCity(seed)
-    : map === 'defense' ? createDefenseMap()
-    : map === 'random' ? (await import('./random-city')).randomCity(seed, chunk.x, chunk.z) : testCity;
+export async function createArena(map: MapId = 'cqb', seed = '', chunk: CityChunk = { x: 0, z: 0 },
+  progress?: (message: string) => void) {
+  const useFixed = (map === 'cityplan' || map === 'elimination' || map === 'push')
+    && (seed === fixedRegionSeed || seed === plannedCityPrefix + fixedRegionSeed);
+  const fixed = useFixed ? await loadFixedRegion(typeof document !== 'undefined') : undefined;
+  if (fixed) progress?.('布置固定城区任务');
+  const layout = map === 'push' ? (seed.startsWith(plannedCityPrefix) || fixed)
+    ? (await import('./planned-push')).createPlannedPush(fixed ? fixedRegionSeed : seed.slice(plannedCityPrefix.length), fixed?.world.city)
+      : (await import('./push-map')).createPushCity(seed)
+    : map === 'cityplan' ? (await import('./planned-ground')).createPlannedGround(fixed ? fixedRegionSeed : seed, fixed?.world.city)
+    : map === 'elimination' ? (await import('./elimination')).createEliminationLayout(fixed ? fixedRegionSeed : seed, fixed?.world.city)
+    : map === 'encounter' || map === 'random' && seed.startsWith(townBattlePrefix)
+      ? (await import('./random-city')).randomCity(seed, 0, 0, map === 'encounter' ? 'encounter' : 'checkpoint')
+    : map === 'random' ? await (async () => {
+      if (seed.startsWith(plannedCityPrefix)) {
+        const { createPlannedCheckpoint } = await import('./planned-checkpoint');
+        const layout = createPlannedCheckpoint(seed.slice(plannedCityPrefix.length), chunk);
+        layout.seed = seed;
+        return layout;
+      }
+      return (await import('./random-city')).randomCity(seed, chunk.x, chunk.z);
+    })() : testCity;
+  if (layout.plannedGround && fixed) {
+    layout.plannedGround.fixedRegion = fixed;
+    const origin = layout.worldOrigin!;
+    const bounds = { minX: origin.x - layout.size.length / 2, minZ: origin.z - layout.size.width / 2,
+      maxX: origin.x + layout.size.length / 2, maxZ: origin.z + layout.size.width / 2 };
+    const existing = layout.streetProps ?? [];
+    const [w, d, height] = streetAssetSizes.lamp;
+    const lamps = [...fixedStreetLights(fixed.world.roads, bounds)].flatMap(lamp => {
+      if (lamp.x < bounds.minX + 1 || lamp.x > bounds.maxX - 1 || lamp.z < bounds.minZ + 1 || lamp.z > bounds.maxZ - 1) return [];
+      const x = lamp.x - origin.x, z = lamp.z - origin.z;
+      const y = bridgeHeight(layout.plannedGround!.bridges, x, z) ?? cityGround(layout.terrain!, x, z);
+      if (y < .2 || layout.buildings.some(b => Math.abs(x - b.x) < b.w / 2 + .35 && Math.abs(z - b.z) < b.d / 2 + .35)) return [];
+      return [{ kind: 'lamp' as const, x, z, y, w, d, height, yaw: lamp.yaw, solid: false, variant: 0 }];
+    });
+    const additions = cityStreetLamps(layout, [...existing.filter(prop => prop.kind !== 'lamp'), ...lamps]);
+    layout.streetProps = [...existing.filter(prop => prop.kind !== 'lamp'), ...lamps, ...additions];
+  }
+  const origin = layout.worldOrigin;
+  if (fixed) progress?.('准备区域地形和空间索引');
+  const regional = fixed && origin && layout.terrain
+    ? new RegionalSurface(fixed.world, origin, layout.terrain) : undefined;
+  const playBounds = regional && origin ? {
+    minX: -regionalWorldEdge - origin.x, maxX: regionalWorldEdge - origin.x,
+    minZ: -regionalWorldEdge - origin.z, maxZ: regionalWorldEdge - origin.z,
+  } : {
+    minX: -layout.size.length / 2, maxX: layout.size.length / 2,
+    minZ: -layout.size.width / 2, maxZ: layout.size.width / 2,
+  };
+  const withinBounds = (x: number, z: number, margin = 0) => x >= playBounds.minX + margin
+    && x <= playBounds.maxX - margin && z >= playBounds.minZ + margin && z <= playBounds.maxZ - margin;
+  if (regional) layout.blocks = layout.blocks.filter(block => block.kind !== 'boundary');
+  const regionalRoads = regional && origin ? regional.world.roads.map(road => ({
+    x: (road.a.x + road.b.x) / 2 - origin.x, z: (road.a.z + road.b.z) / 2 - origin.z,
+    w: Math.hypot(road.b.x - road.a.x, road.b.z - road.a.z), d: road.width,
+    angle: Math.atan2(road.a.z - road.b.z, road.b.x - road.a.x),
+    main: road.kind === 'highway' || road.kind === 'arterial',
+  })) : undefined;
+  let regionalRoadLookup: ReturnType<typeof roadLookupFor> | undefined;
   const getSpawn = () => ({ ...layout.spawn });
   let indexedRoads = layout.roads;
   let roadLookup = roadLookupFor(indexedRoads);
   function isRoadAt(x: number, z: number, inset = 0, mainOnly = false) {
+    if (regionalRoads && (Math.abs(x) > layout.size.length / 2 || Math.abs(z) > layout.size.width / 2)) {
+      regionalRoadLookup ??= roadLookupFor(regionalRoads, 512);
+      return regionalRoadLookup(x, z, inset, mainOnly);
+    }
     if (indexedRoads !== layout.roads) {
       indexedRoads = layout.roads;
       roadLookup = roadLookupFor(indexedRoads);
@@ -68,14 +135,39 @@ export async function createArena(map: MapId = 'cqb', seed = '', chunk: CityChun
   }
   for (const block of mapBlocks) indexCover(block);
   const graded = layout.terrain;
-  const ground = graded ? (x: number, z: number) => cityGround(graded, x, z) : () => 0;
+  const groundPlan = layout.plannedGround;
+  const detail = groundPlan?.detailBounds;
+  const bridges = [...(groundPlan?.bridges ?? [])];
+  if (regional && origin) {
+    const city = regional.world.city;
+    const inner = layout.size.length / 2;
+    const x0 = origin.x - inner, x1 = origin.x + inner, z0 = origin.z - inner, z1 = origin.z + inner;
+    const outside = [
+      { minX: -regionalWorldEdge, maxX: x0, minZ: -regionalWorldEdge, maxZ: regionalWorldEdge },
+      { minX: x1, maxX: regionalWorldEdge, minZ: -regionalWorldEdge, maxZ: regionalWorldEdge },
+      { minX: x0, maxX: x1, minZ: -regionalWorldEdge, maxZ: z0 },
+      { minX: x0, maxX: x1, minZ: z1, maxZ: regionalWorldEdge },
+    ];
+    for (const bridge of city.bridges) {
+      const road = city.roads.find(road => road.id === bridge.roadId);
+      if (!road) continue;
+      for (const area of outside) {
+        const clipped = clipPlannedRoad(road, area);
+        if (clipped) bridges.push(...plannedBridgeSpans(bridge, clipped, origin, point => samplePlannedHeight(city, point)));
+      }
+    }
+  }
+  const ground = groundPlan && graded ? (x: number, z: number) => Math.max(regional && origin
+    ? regional.flightHeight(x + origin.x, z + origin.z) : cityGround(graded, x, z),
+    bridgeHeight(bridges, x, z) ?? -Infinity)
+    : graded ? (x: number, z: number) => cityGround(graded, x, z) : () => 0;
+  const inWater = (x: number, z: number) => groundPlan !== undefined && ground(x, z) < groundPlan.waterY;
   let spawn = getSpawn();
   await RAPIER.init();
   const world = new RAPIER.World({ x: 0, y: 0, z: 0 });
   world.timestep = controls.fixedStep;
   let physicsProfile: { steps: number; ms: number; sources: Record<string, number> } | undefined;
   const movingVehicles = new Map<RAPIER.Collider, { x: number; z: number }>();
-  let batching = false;
   let disposed = false;
   function stepPhysics(source = 'map') {
     movingVehicles.clear();
@@ -91,9 +183,73 @@ export async function createArena(map: MapId = 'cqb', seed = '', chunk: CityChun
     profile.sources[source] = (profile.sources[source] ?? 0) + 1;
   }
 
-  const cityMesh = graded ? cityTerrainMesh(graded) : undefined;
-  const sand = world.createCollider(cityMesh ? RAPIER.ColliderDesc.trimesh(cityMesh.vertices, cityMesh.indices)
-    : RAPIER.ColliderDesc.cuboid(layout.size.length / 2, .5, layout.size.width / 2).setTranslation(0, -.5, 0));
+  const groundHandles = new Set<number>();
+  const registerGround = (mesh: { vertices: Float32Array; indices: Uint32Array }) => {
+    const body = world.createCollider(RAPIER.ColliderDesc.trimesh(mesh.vertices, mesh.indices));
+    groundHandles.add(body.handle);
+    return body;
+  };
+  const terrainTiles = new Map<string, RAPIER.Collider[]>();
+  let lastGroundTile = '';
+  const regionalHouses = new Map<string, RegionalBuilding[]>();
+  const tileKey = (x: number, z: number) => x + ':' + z;
+  if (regional && origin) {
+    const vertices = new Float32Array(regional.apron);
+    registerGround({ vertices, indices: Uint32Array.from({ length: vertices.length / 3 }, (_, i) => i) });
+    for (const house of regionalBuildings(regional.world)) {
+      const site = detail ? house.site ?? house : house;
+      if (detail ? inWorldBounds(detail, { x: site.x - origin.x, z: site.z - origin.z })
+        : Math.abs(house.x - origin.x) < layout.size.length / 2 && Math.abs(house.z - origin.z) < layout.size.width / 2) continue;
+      const key = tileKey(Math.floor(house.x / regionalFineSize), Math.floor(house.z / regionalFineSize));
+      const list = regionalHouses.get(key);
+      if (list) list.push(house);
+      else regionalHouses.set(key, [house]);
+    }
+  }
+  function prepareRegionalGround(x: number, z: number) {
+    if (!regional || !origin || !withinBounds(x, z)) return;
+    const size = regionalFineSize;
+    const ix = Math.floor((x + origin.x) / size), iz = Math.floor((z + origin.z) / size);
+    const focus = tileKey(ix, iz);
+    if (lastGroundTile === focus) return;
+    lastGroundTile = focus;
+    let changed = false;
+    for (let row = iz - 1; row <= iz + 1; row++) for (let column = ix - 1; column <= ix + 1; column++) {
+      const tx = column * size, tz = row * size;
+      if (tx < -regionalWorldEdge || tz < -regionalWorldEdge || tx >= regionalWorldEdge || tz >= regionalWorldEdge) continue;
+      const key = tileKey(column, row), active = terrainTiles.get(key);
+      if (active) {
+        terrainTiles.delete(key);
+        terrainTiles.set(key, active);
+        continue;
+      }
+      const bodies: RAPIER.Collider[] = [];
+      const tile = regional.build({ x: tx, z: tz, size });
+      if (tile.indices.length) bodies.push(registerGround({ vertices: tile.position, indices: new Uint32Array(tile.indices) }));
+      for (const house of regionalHouses.get(key) ?? []) {
+        const floor = regional.flightHeight(house.x, house.z), foundation = house.foundation ?? floor;
+        const bottom = Math.min(foundation, floor) - .4, top = foundation + house.height - .4;
+        bodies.push(world.createCollider(RAPIER.ColliderDesc.cuboid(house.width / 2, (top - bottom) / 2, house.depth / 2)
+          .setTranslation(house.x - origin.x, (top + bottom) / 2, house.z - origin.z)));
+      }
+      terrainTiles.set(key, bodies);
+      changed ||= bodies.length > 0;
+    }
+    while (terrainTiles.size > 64) {
+      const oldest = terrainTiles.keys().next().value!;
+      for (const body of terrainTiles.get(oldest)!) {
+        groundHandles.delete(body.handle);
+        world.removeCollider(body, false);
+        changed = true;
+      }
+      terrainTiles.delete(oldest);
+    }
+    if (changed) stepPhysics('regionalGround');
+  }
+  const boundaryHandles = new Set<number>();
+  for (const span of bridges) {
+    registerGround(bridgeMesh(span));
+  }
   function addBlocks(blocks: readonly Block[], staged?: RAPIER.Collider[]) {
     const create = (description: RAPIER.ColliderDesc) => {
       const body = world.createCollider(staged ? description.setEnabled(false) : description);
@@ -108,6 +264,7 @@ export async function createArena(map: MapId = 'cqb', seed = '', chunk: CityChun
       const canEncloseCharacter = Math.min(width, height, depth) >= proneProbeRadius * 2;
       if (block.kind === 'boundary' || canEncloseCharacter) {
         const body = create(RAPIER.ColliderDesc.cuboid(width / 2, height / 2, depth / 2).setTranslation(x, y, z));
+        if (block.kind === 'boundary') boundaryHandles.add(body.handle);
         if (low) lowCoverHandles.add(body.handle);
         continue;
       }
@@ -127,7 +284,6 @@ export async function createArena(map: MapId = 'cqb', seed = '', chunk: CityChun
       if (tile.low) lowCoverHandles.add(body.handle);
     }
   }
-  addBlocks(mapBlocks);
   function addStairs(stairs: UrbanLayout['stairs'], staged?: RAPIER.Collider[]) {
     for (const { x, from, to, width, height, base = 0, slab } of stairs) {
       const vertices = [-1, 1].flatMap(side => {
@@ -143,7 +299,29 @@ export async function createArena(map: MapId = 'cqb', seed = '', chunk: CityChun
       staged?.push(body);
     }
   }
-  addStairs(layout.stairs);
+  try {
+    if (fixed || layout.townBattle) progress?.('建立城区碰撞图块');
+    if ((fixed || map === 'cityplan' || map === 'elimination' || layout.townBattle) && graded) {
+      const tiles = cityCollisionTiles(layout);
+      for (const [index, tile] of tiles.entries()) {
+        registerGround(cityTerrainMesh(graded, tile.terrain));
+        addBlocks(tile.blocks);
+        addStairs(tile.stairs);
+        if (fixed || layout.townBattle && (index === tiles.length - 1 || index % 10 === 0))
+          progress?.(`城区碰撞 ${index + 1}/${tiles.length}`);
+        await new Promise<void>(resolve => setTimeout(resolve, 0));
+      }
+    } else {
+      if (graded) registerGround(cityTerrainMesh(graded));
+      else groundHandles.add(world.createCollider(RAPIER.ColliderDesc.cuboid(layout.size.length / 2, .5,
+        layout.size.width / 2).setTranslation(0, -.5, 0)).handle);
+      addBlocks(mapBlocks);
+      addStairs(layout.stairs);
+    }
+  } catch (error) {
+    world.free();
+    throw error;
+  }
   let sceneryRevision = 0;
   const center = controls.capsuleHalfHeight + controls.radius + 0.02;
   let capsuleCenter = center;
@@ -168,7 +346,9 @@ export async function createArena(map: MapId = 'cqb', seed = '', chunk: CityChun
   const botShape = new RAPIER.Capsule(.50, .27);
   const upright = { x: 0, y: 0, z: 0, w: 1 };
   const position: RAPIER.Vector = { ...spawn };
+  if (fixed) progress?.('初始化碰撞查询');
   world.step();
+  if (fixed) progress?.('城区碰撞就绪');
 
   function syncCollider() {
     const y = position.y + capsuleCenter;
@@ -210,9 +390,10 @@ export async function createArena(map: MapId = 'cqb', seed = '', chunk: CityChun
     const distance = rayTime(new RAPIER.Ray({ x, y: from, z }, { x: 0, y: -1, z: 0 }), 180);
     return distance === undefined ? ground(x, z) : from - distance;
   }
-  function rayTime(ray: RAPIER.Ray, range: number, ignore?: number) {
+  function rayTime(ray: RAPIER.Ray, range: number, ignore?: number, ignoreBoundary = false) {
     let time = world.castRay(ray, range, true, undefined, undefined, collider, undefined,
-      hit => hit.handle !== ignore && !movingVehicles.has(hit))?.timeOfImpact;
+      hit => hit.handle !== ignore && !movingVehicles.has(hit)
+        && (!ignoreBoundary || !boundaryHandles.has(hit.handle)))?.timeOfImpact;
     for (const [body, point] of movingVehicles) {
       if (body.handle === ignore || !candidate(point, ray.origin, ray.dir, time ?? range, 5)) continue;
       const distance = body.castRay(ray, time ?? range, true);
@@ -225,17 +406,14 @@ export async function createArena(map: MapId = 'cqb', seed = '', chunk: CityChun
     map,
     cityChunk: { ...chunk },
     layout,
+    playBounds,
+    withinBounds,
     ground,
     position,
     startPhysicsProfile(enabled: boolean) {
       physicsProfile = enabled ? { steps: 0, ms: 0, sources: {} } : undefined;
     },
     physicsSnapshot() { return { ...physicsProfile }; },
-    beginSimulationStep() { batching = true; },
-    finishSimulationStep() {
-      batching = false;
-      if (movingVehicles.size) stepPhysics('vehicleBatch');
-    },
     isDisposed() { return disposed; },
     dispose() { disposed = true; world.free(); },
     blocks: mapBlocks,
@@ -351,23 +529,24 @@ export async function createArena(map: MapId = 'cqb', seed = '', chunk: CityChun
         && isRoadAt(point.x, point.z);
     },
     botSegment(from: RAPIER.Vector, to: RAPIER.Vector, ignorePushGates = false, allowDeparture = false) {
-      const size = layout.size;
-      if (Math.abs(to.x) >= size.length / 2 || Math.abs(to.z) >= size.width / 2) return false;
+      if (!withinBounds(to.x, to.z, .01)) return false;
       if (!doorwayIndex.allows(from, to)) return false;
       const onGround = graded && Math.abs(from.y - ground(from.x, from.z)) < .18
         && Math.abs(to.y - ground(to.x, to.z)) < .18;
       if (onGround) {
         const span = Math.hypot(to.x - from.x, to.z - from.z);
         const count = Math.max(1, Math.ceil(span / 3));
+        // Graded ground can slide a walking capsule sideways between route nodes.
+        const clearance = fixed ? .085 : .015;
         let previous = from;
         for (let i = 1; i <= count; i += 1) {
           const x = from.x + (to.x - from.x) * i / count;
           const z = from.z + (to.z - from.z) * i / count;
           const y = ground(x, z);
           const step = { x: x - previous.x, y: y - previous.y, z: z - previous.z };
-          if (Math.abs(step.y) > .20 + Math.hypot(step.x, step.z) * .78
+          if (inWater(x, z) || Math.abs(step.y) > .20 + Math.hypot(step.x, step.z) * .78
             || shapeTime({ x: previous.x, y: previous.y + .98, z: previous.z }, upright, step,
-              botShape, .015, hit => hit.handle !== sand.handle, !allowDeparture) !== undefined) return false;
+              botShape, clearance, hit => !groundHandles.has(hit.handle), !allowDeparture) !== undefined) return false;
           previous = { x, y, z };
         }
         return true;
@@ -381,18 +560,20 @@ export async function createArena(map: MapId = 'cqb', seed = '', chunk: CityChun
         anyCollider);
     },
     place(x: number, y: number, z: number) {
+      prepareRegionalGround(x, z);
       Object.assign(position, { x, y: map === 'push' ? Math.max(0, y) : y, z });
       syncCollider();
     },
     canPlaceVehicle(x: number, z: number, yaw: number, kind: VehicleKind, ignore?: number, ignoreLowCover = false) {
       const { width, height, length } = vehicleSpecs[kind];
       const reach = Math.hypot(width, length) / 2;
-      if (Math.abs(x) > layout.size.length / 2 - reach || Math.abs(z) > layout.size.width / 2 - reach) return false;
-      if (Math.hypot(ground(x + 2, z) - ground(x - 2, z), ground(x, z + 2) - ground(x, z - 2)) > 1.1) return false;
+      if (!withinBounds(x, z, reach)) return false;
+      prepareRegionalGround(x, z);
+      if (inWater(x, z) || Math.hypot(ground(x + 2, z) - ground(x - 2, z), ground(x, z + 2) - ground(x, z - 2)) > 1.1) return false;
       return !overlaps({ x, y: ground(x, z) + height / 2, z },
         { x: 0, y: Math.sin(yaw / 2), z: 0, w: Math.cos(yaw / 2) },
         new RAPIER.Cuboid(width / 2 + .18, height / 2, length / 2 + .18),
-        hit => hit.handle !== sand.handle && hit.handle !== ignore
+        hit => !groundHandles.has(hit.handle) && hit.handle !== ignore
           && (!ignoreLowCover || !lowCoverHandles.has(hit.handle)));
     },
     addVehicle(x: number, z: number, yaw: number, kind: VehicleKind = 'aav7') {
@@ -408,8 +589,9 @@ export async function createArena(map: MapId = 'cqb', seed = '', chunk: CityChun
       return {
         place(x: number, z: number, yaw: number) {
           place(x, z, yaw);
-          if (batching) movingVehicles.set(body, { x, z });
-          else stepPhysics('vehicle');
+          // Shape/ray queries already check moved vehicles at their current transform.
+          // Keep that small set until a query really needs the full broad phase.
+          movingVehicles.set(body, { x, z });
         },
         handle: body.handle,
         hitDistance(origin: RAPIER.Vector, direction: RAPIER.Vector, range: number) {
@@ -419,17 +601,19 @@ export async function createArena(map: MapId = 'cqb', seed = '', chunk: CityChun
         remove() { world.removeCollider(body, false); stepPhysics('vehicleRemoved'); },
         exitClear(from: RAPIER.Vector, to: RAPIER.Vector) {
           return shapeTime(from, upright, { x: to.x - from.x, y: to.y - from.y, z: to.z - from.z },
-            cameraShape, 0.02, hit => hit.handle !== sand.handle && hit.handle !== body.handle) === undefined;
+            cameraShape, 0.02, hit => !groundHandles.has(hit.handle) && hit.handle !== body.handle) === undefined;
         },
         clear(x: number, z: number, yaw: number, dx: number, dz: number) {
+          if (regional && !withinBounds(x + dx, z + dz, Math.hypot(width, length) / 2)) return false;
+          prepareRegionalGround(x + dx, z + dz);
           return [-wheelbase * .946, 0, wheelbase * .946].every(offset => {
             const tx = x - offset * Math.sin(yaw), tz = z - offset * Math.cos(yaw);
             const y = ground(tx, tz);
             const rotation = { x: 0, y: Math.sin(yaw / 2), z: 0, w: Math.cos(yaw / 2) };
-            return shapeTime({ x: tx, y: y + height * .34, z: tz }, rotation,
+            return !inWater(tx + dx, tz + dz) && shapeTime({ x: tx, y: y + height * .34, z: tz }, rotation,
               { x: dx, y: ground(tx + dx, tz + dz) - y, z: dz },
-              probe, 0.015, hit => hit.handle !== sand.handle && hit.handle !== body.handle
-                && !lowCoverHandles.has(hit.handle)) === undefined;
+              probe, 0.015, hit => !groundHandles.has(hit.handle) && hit.handle !== body.handle
+                && !lowCoverHandles.has(hit.handle), false) === undefined;
           });
         },
       };
@@ -443,6 +627,7 @@ export async function createArena(map: MapId = 'cqb', seed = '', chunk: CityChun
       syncCollider();
     },
     reset(at = spawn) {
+      prepareRegionalGround(at.x, at.z);
       Object.assign(position, at);
       if (map === 'push') position.y = Math.max(0, position.y);
       capsuleCenter = center;
@@ -457,7 +642,21 @@ export async function createArena(map: MapId = 'cqb', seed = '', chunk: CityChun
     },
     move(x: number, z: number, y = 0, airborne = false) {
       if (x === 0 && z === 0 && y === 0) return;
-      character.computeColliderMovement(collider, { x, y: airborne ? y : -0.025, z });
+      if (regional) {
+        x = Math.max(playBounds.minX + .3, Math.min(playBounds.maxX - .3, position.x + x)) - position.x;
+        z = Math.max(playBounds.minZ + .3, Math.min(playBounds.maxZ - .3, position.z + z)) - position.z;
+        prepareRegionalGround(position.x + x, position.z + z);
+      }
+      const travel = { x, y: airborne ? y : -0.025, z };
+      // Rapier's character controller cannot query the current poses separately.
+      // Refresh only when a moved hull could be in the swept volume.
+      for (const point of movingVehicles.values()) {
+        if (!candidate(point, position, travel, 1, 7)) continue;
+        stepPhysics('characterNearVehicle');
+        break;
+      }
+      character.computeColliderMovement(collider, travel, undefined, undefined,
+        movingVehicles.size ? hit => !movingVehicles.has(hit) : undefined);
       const delta = character.computedMovement();
       position.x += delta.x;
       position.z += delta.z;
@@ -469,15 +668,18 @@ export async function createArena(map: MapId = 'cqb', seed = '', chunk: CityChun
       if (position.y > this.groundHeight() + 0.055) this.move(0, 0, -0.22, true);
     },
     cameraFraction(origin: RAPIER.Vector, travel: RAPIER.Vector, ignoredVehicle?: number) {
+      if (regional && (Math.abs(origin.x) > layout.size.length / 2 || Math.abs(origin.z) > layout.size.width / 2))
+        prepareRegionalGround(origin.x, origin.z);
       return shapeTime(origin, upright, travel, cameraShape, 0.02, hit => hit.handle !== ignoredVehicle) ?? 1;
     },
     roamingCameraFraction(origin: RAPIER.Vector, travel: RAPIER.Vector) {
+      prepareRegionalGround(origin.x + travel.x, origin.z + travel.z);
       const impact = shapeTime(origin, upright, travel, cameraShape, .012, anyCollider, false);
       if (impact === undefined) return 1;
       return Math.max(0, impact - .004 / Math.hypot(travel.x, travel.y, travel.z));
     },
-    shotDistance(origin: RAPIER.Vector, direction: RAPIER.Vector, range: number, ignore?: number) {
-      return rayTime(new RAPIER.Ray(origin, direction), range, ignore) ?? null;
+    shotDistance(origin: RAPIER.Vector, direction: RAPIER.Vector, range: number, ignore?: number, ignoreBoundary = false) {
+      return rayTime(new RAPIER.Ray(origin, direction), range, ignore, ignoreBoundary) ?? null;
     },
     throwableImpact(origin: RAPIER.Vector, direction: RAPIER.Vector, range: number) {
       const ray = new RAPIER.Ray(origin, direction);

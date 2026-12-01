@@ -8,6 +8,8 @@ import { insideCheckpoint } from './checkpoint';
 import { passedDoorway } from './building-navigation';
 import type { NavPoint, RouteSearch } from './cqb-navigation';
 import type { PlayerShotPose } from './player-shot';
+import { coverThreats, exposedCoverThreat } from './cover-safety';
+import { tacticalCoverHeight } from './cover';
 
 type Point = { x: number; y: number; z: number };
 export type TacticalPlayerDebug = { position: Point; route: Point[]; aim?: { origin: Point; target: Point } };
@@ -23,6 +25,9 @@ export class TacticalPlayer {
   private target?: Enemy;
   private seekAt = 0;
   private coverAt = 0;
+  private safetyAt = 0;
+  private threats: Point[] = [];
+  private observedThreats: Point[] = [];
   private nextWatch = 0;
   private watchPost?: BuildingPost;
   private watchPlan?: { posts: BuildingPost[]; search?: RouteSearch; building: NonNullable<ReturnType<Arena['buildingAt']>> };
@@ -50,6 +55,8 @@ export class TacticalPlayer {
     this.hasAim = false;
     this.target = this.ordnance = undefined;
     this.seekAt = this.coverAt = this.explosiveCheckAt = 0;
+    this.safetyAt = 0;
+    this.threats = this.observedThreats = [];
     this.lastSeen = -Infinity;
   }
 
@@ -103,12 +110,34 @@ export class TacticalPlayer {
       this.lastSeen = now;
       if (this.watchPost) this.nextWatch = now + buildingWatchTime;
     }
+    if (!this.manualGoal && now >= this.safetyAt) {
+      this.safetyAt = now + .55;
+      this.threats = coverThreats([
+        visible ? this.lastKnown.clone() : undefined,
+        ...combat.playerCoverContacts.filter(contact => now - contact.at <= 5).map(contact => contact.point),
+        ...this.observedThreats,
+        ...combat.teamReports('friendly').filter(report => now - report.seenAt < 4 && eye.distanceTo(report.point) < 100)
+          .map(report => report.point),
+      ]);
+      const post = this.watchPost;
+      const exposedPost = post && exposedCoverThreat(arena, post.point,
+        tacticalCoverHeight(post.block.y + post.block.height / 2 - post.point.y), this.threats);
+      if (exposedPost || player.cover.exposedTo(this.threats)) {
+        if (post) this.rejectedPost = { point: post.point, until: now + 5 };
+        this.watchPost = this.watchPlan = undefined;
+        this.route = [];
+        this.coverAt = now;
+        player.cover.detach();
+      }
+    }
 
     const reached = (next: NavPoint) => next.doorway
       ? passedDoorway(position, next, this.route[1], arena.botSegment)
       : next.stair || this.route[1]?.stair
         ? Math.hypot(position.x - next.x, position.z - next.z) < .10 && Math.abs(position.y - next.y) < .28
-        : Math.hypot(position.x - next.x, position.y - next.y, position.z - next.z) < .48;
+        : Math.hypot(position.x - next.x, position.y - next.y, position.z - next.z) < .48
+          && (!arena.layout?.plannedGround || !this.route[1]
+            || Math.hypot(position.x - next.x, position.z - next.z) < .10 || arena.botSegment(position, this.route[1]));
     const navigating = this.route.length > 0;
     while (this.route[0] && reached(this.route[0])) {
       this.route.shift();
@@ -119,10 +148,10 @@ export class TacticalPlayer {
       this.manualGoal = this.reportBlocked = undefined;
       if (this.watchPost) {
         this.nextWatch = now + buildingWatchTime;
-        player.cover.attachTactical(1.25, this.watchPost.block);
+        player.cover.attachTactical(1.25, this.watchPost.block, this.threats);
       }
     }
-    if (!this.route.length && !this.manualGoal) this.stepWatch(player, combat, eye, visible);
+    if (!this.route.length && !this.manualGoal) this.stepWatch(player, combat, visible);
     const next = this.route[0];
     if (next) {
       const horizontal = Math.hypot(next.x - position.x, next.z - position.z);
@@ -215,18 +244,16 @@ export class TacticalPlayer {
     }
   }
 
-  private stepWatch(player: Player, combat: RangeCombat, eye: Vector3, visible: boolean) {
+  private stepWatch(player: Player, combat: RangeCombat, visible: boolean) {
     const { arena } = player;
     const now = combat.time;
     if (!this.watchPlan) {
       if (now < this.coverAt) return;
       this.coverAt = now + 4;
       const building = arena.buildingAt?.(arena.position);
-      const shared = building && !visible ? combat.teamReports('friendly').find(report =>
-        now - report.seenAt < 6 && eye.distanceTo(report.point) < 110) : undefined;
-      const threat = now - this.lastSeen < 8 ? this.lastKnown : shared?.point;
+      const threat = this.threats[0] ?? (now - this.lastSeen < 8 ? this.lastKnown : undefined);
       if (!building) {
-        if (threat && now - this.lastSeen < 2) player.cover.attachNearby(5, undefined, threat);
+        if (this.threats.length) this.seekNearbyShelter(player, now, 5);
         return;
       }
       if (this.watchPost && now < this.nextWatch && (visible || !threat)) {
@@ -237,7 +264,7 @@ export class TacticalPlayer {
         Boolean(this.rejectedPost && now < this.rejectedPost.until && this.near(candidate, this.rejectedPost.point)
           || this.previousPost && now < this.nextWatch && this.near(candidate, this.previousPost))
         || combat.targets.some(actor => actor.cqb.team === 'friendly' && actor.health.hp > 0
-          && [actor, actor.cqb.cover?.hide, actor.cqb.squadDeployment?.hide].some(point => point && this.near(candidate, point))))
+          && [actor, actor.cqb.cover?.hide, actor.cqb.squadDeployment?.hide].some(point => point && this.near(candidate, point))), this.threats)
         .filter(post => !this.watchPost || !threat || post.seesEnemy || now >= this.nextWatch);
       const countByRank = new Map<number, number>();
       this.watchPlan = {
@@ -254,7 +281,7 @@ export class TacticalPlayer {
     const post = plan.posts[0];
     if (!post) {
       this.watchPlan = undefined;
-      if (!this.watchPost) player.cover.attachTactical(2.5, undefined, visible ? this.lastKnown : undefined);
+      if (!this.watchPost) this.seekNearbyShelter(player, now, 2.5);
       return;
     }
     plan.search ??= combat.tacticalPlayerSearch(arena, post.point);
@@ -278,6 +305,27 @@ export class TacticalPlayer {
     } while (performance.now() < deadline);
   }
 
+  private seekNearbyShelter(player: Player, now: number, reach: number) {
+    const { arena } = player;
+    const { position } = arena;
+    player.cover.attachTactical(reach, undefined, this.threats);
+    if (player.cover.attaching || player.cover.attached
+      || !exposedCoverThreat(arena, position, 1.36, this.threats)) return;
+    const threat = this.threats[0];
+    const away = Math.atan2(position.z - threat.z, position.x - threat.x);
+    for (const radius of [2.4, 4.8, 7]) for (const offset of [0, 1, -1, 1.8, -1.8]) {
+      const x = position.x + Math.cos(away + offset) * radius, z = position.z + Math.sin(away + offset) * radius;
+      const y = arena.surfaceHeight(x, z, position.y + .28);
+      const point = { x, y, z };
+      if (Math.abs(y - position.y) > .28 || !arena.canOccupy(x, y + .06, z)
+        || exposedCoverThreat(arena, point, 1.36, this.threats) || !arena.botSegment(position, point)) continue;
+      this.route = [point];
+      this.bestRemaining = Infinity;
+      this.progressAt = now;
+      return;
+    }
+  }
+
   private near(a: Point, b: Point) {
     return Math.hypot(a.x - b.x, a.y - b.y, a.z - b.z) < 1.5;
   }
@@ -295,16 +343,17 @@ export class TacticalPlayer {
   shotPose(): PlayerShotPose { return this.shot; }
 
   private chooseTarget(arena: Arena, combat: RangeCombat, eye: Vector3) {
-    let closest = 250;
-    let target: Enemy | undefined;
+    const nearby: { distance: number; actor: Enemy; point: Point }[] = [];
     for (const actor of combat.targets) {
       if (actor.cqb.team === 'friendly' || actor.health.hp <= 0 || actor.cqb.retreatExited) continue;
       const distance = Math.hypot(actor.x - eye.x, actor.z - eye.z);
-      if (distance >= closest || !this.visible(arena, eye, actor)) continue;
-      closest = distance;
-      target = actor;
+      if (distance >= (nearby.length === 3 ? nearby[2].distance : 250) || !this.visible(arena, eye, actor)) continue;
+      nearby.push({ distance, actor, point: this.spot.clone() });
+      nearby.sort((a, b) => a.distance - b.distance);
+      if (nearby.length > 3) nearby.pop();
     }
-    return target;
+    this.observedThreats = nearby.map(contact => contact.point);
+    return nearby[0]?.actor;
   }
 
   private chooseOrdnance(arena: Arena, combat: RangeCombat, target: Enemy, eye: Vector3, noFirearm: boolean) {

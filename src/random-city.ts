@@ -1,12 +1,14 @@
 import type { Block } from './arena';
+import { townApproachLanes, townBattleSize } from './config';
 import type { CityCheckpoint, Material, Solid, UrbanLayout, UrbanRect } from './cqb';
 import { cityGround, citySeed, makeCityTerrain, naturalCityHeight } from './city-terrain';
 import { streetFootprint, streetProps } from './street-layout';
 import { dressCityStreets } from './push-streets';
-import { buildingCatalogue, cityFrontageBuilding, createBuilding, districtTheme, fitBuilding, furnitureSizes, type BuildingInstance, type FurnitureInstance } from './building-assets';
+import { buildingCatalogue, cityFrontageBuilding, createBuilding, districtTheme, fitBuilding, furnitureBlock, type BuildingInstance, type FurnitureInstance } from './building-assets';
 import { cityRoadWidths } from './roads';
+import { urbanLotPitch, urbanRoadSetback } from './urban-spacing';
 
-const size = { length: 500, width: 500, road: cityRoadWidths.main };
+const legacySize = { length: 500, width: 500, road: cityRoadWidths.main };
 const cell = 10;
 
 
@@ -21,14 +23,17 @@ function generator(seed: string) {
 const overlaps = (a: UrbanRect, b: UrbanRect, margin = 0) =>
   Math.abs(a.x - b.x) < (a.w + b.w) / 2 + margin && Math.abs(a.z - b.z) < (a.d + b.d) / 2 + margin;
 
-export function randomCity(seed: string, chunkX = 0, chunkZ = 0): UrbanLayout {
+export function randomCity(seed: string, chunkX = 0, chunkZ = 0, townBattle?: UrbanLayout['townBattle']): UrbanLayout {
+  const townHalf = townBattleSize.city / 2;
+  const size = townBattle ? { ...legacySize, length: townBattleSize.map, width: townBattleSize.map } : legacySize;
+  const halfX = size.length / 2, halfZ = size.width / 2;
   const hash = citySeed(`city-v3-assets|${seed}`);
   const roll = generator(`${hash}|${chunkX}|${chunkZ}`);
   const frontageRoll = generator(`${hash}|${chunkX}|${chunkZ}|frontage`);
   const frontageRandom = () => frontageRoll(0x100000000) / 0x100000000;
   const streetOffset = (roll(5) - 2) * 8;
-  const mainZ = chunkX === 0 && chunkZ === 0 ? streetOffset : (generator(`${hash}|0|${chunkZ}`)(5) - 2) * 8;
-  const roads: UrbanLayout['roads'][number][] = [{ x: 0, z: mainZ, w: 500, d: size.road, main: true }];
+  const mainZ = townBattle ? 0 : chunkX === 0 && chunkZ === 0 ? streetOffset : (generator(`${hash}|0|${chunkZ}`)(5) - 2) * 8;
+  const roads: UrbanLayout['roads'][number][] = [{ x: 0, z: mainZ, w: townHalf * 2, d: size.road, main: true }];
   const plazas: UrbanRect[] = [];
   const buildings: UrbanLayout['buildings'][number][] = [];
   const windows: UrbanLayout['windows'][number][] = [];
@@ -52,7 +57,7 @@ export function randomCity(seed: string, chunkX = 0, chunkZ = 0): UrbanLayout {
   };
   const junctions = [-181, -94, -7, 82, 171].map(x => x + roll(9) - 4);
   for (const side of [-1, 1]) {
-    const outerZ = side * (189 + roll(9));
+    const outerZ = side * (townHalf - 61 + roll(9));
     const outer = junctions.map(x => {
       const bend = mainZ + side * (59 + roll(34));
       const endX = x + roll(35) - 17;
@@ -61,20 +66,30 @@ export function randomCity(seed: string, chunkX = 0, chunkZ = 0): UrbanLayout {
       road(endX, bend, endX, outerZ, cityRoadWidths.alley);
       return endX;
     });
-    road(-221, outerZ, 221, outerZ);
+    road(29 - townHalf, outerZ, townHalf - 29, outerZ);
     for (const sign of [-1, 1]) {
-      const plaza = { x: sign * 221, z: side * 222, w: 10 + 10 * roll(2), d: 10 + 10 * roll(2) };
+      const plaza = { x: sign * (townHalf - 29), z: side * (townHalf - 28), w: 10 + 10 * roll(2), d: 10 + 10 * roll(2) };
       plazas.push(plaza);
       road(plaza.x, outerZ, plaza.x, plaza.z);
     }
     const link = side * (121 + roll(16));
-    road(outer[0], link, outer[4], link, cityRoadWidths.alley);
+    road(outer[0], link, outer.at(-1)!, link, cityRoadWidths.alley);
   }
-  road(0, -250, 0, 250, cityRoadWidths.main);
-  const spawnX = -232;
-  const spawnZ = mainZ + 3;
+  road(0, -townHalf, 0, townHalf, cityRoadWidths.main);
+  if (townBattle) for (const z of townApproachLanes) {
+    if (z !== mainZ) road(-townHalf, z, townHalf, z);
+  }
+  const spawnX = townBattle === 'encounter' ? -townHalf - 40 : townBattle ? -townHalf - 130 : -232;
+  if (townBattle) for (const side of [-1, 1]) {
+    const lanes = townBattle === 'encounter' ? townApproachLanes : [0];
+    const edge = -spawnX + 30;
+    const entrance = side * (townHalf - 5);
+    for (const z of lanes) road(entrance, z, side * edge, z, cityRoadWidths.side);
+    if (townBattle === 'encounter') road(entrance, townApproachLanes[0], entrance, townApproachLanes.at(-1)!);
+  }
+  const spawnZ = townBattle ? mainZ : mainZ + 3;
   // Reserve two side escapes around each solid screen before packing buildings.
-  for (const side of [-1, 1]) {
+  if (!townBattle) for (const side of [-1, 1]) {
     const inner = side * 206, outer = side * 237;
     plazas.push({ x: side * 231, z: spawnZ, w: 26, d: 35 });
     for (const exit of [-1, 1]) {
@@ -88,18 +103,20 @@ export function randomCity(seed: string, chunkX = 0, chunkZ = 0): UrbanLayout {
   const pads: { x: number; z: number; w: number; d: number; y: number }[] = [];
   let available = 0, occupied = 0;
   const vacancy = roll(8);
-  for (let z = -218; z <= 218; z += 29) for (let x = -216; x <= 216; x += 35) {
+  for (let z = 32 - townHalf; z <= townHalf - 32; z += urbanLotPitch.z) for (let x = 34 - townHalf; x <= townHalf - 34; x += urbanLotPitch.x) {
     const pieces: { x: number; z: number; ix: number; iz: number }[] = [];
     for (let iz = 0; iz < 2; iz += 1) for (let ix = 0; ix < 3; ix += 1) {
       const tile = { x: x + (ix - 1) * cell, z: z + (iz - .5) * cell, w: cell, d: cell };
-      if (roads.some(entry => overlaps(tile, entry, 2)) || plazas.some(entry => overlaps(tile, entry, 3))) continue;
+      if (roads.some(entry => overlaps(tile, entry, urbanRoadSetback)) || plazas.some(entry => overlaps(tile, entry, 1.2))) continue;
       available += 1;
       if (available % 8 === vacancy) continue;
       pieces.push({ x: tile.x, z: tile.z, ix, iz });
       occupied += 1;
     }
     if (!pieces.length) continue;
-    const y = Math.round(naturalCityHeight(hash, x + chunkX * 500, z + chunkZ * 500) * 4) / 4;
+    // Dense blocks need shallower terraces so the graded lane can meet door sills on both sides.
+    const natural = naturalCityHeight(hash, x + chunkX * 500, z + chunkZ * 500);
+    const y = townBattle ? 5 : Math.round((5 + (natural - 5) * .15) * 32) / 32;
     const minX = Math.min(...pieces.map(piece => piece.x)), maxX = Math.max(...pieces.map(piece => piece.x));
     const minZ = Math.min(...pieces.map(piece => piece.z)), maxZ = Math.max(...pieces.map(piece => piece.z));
     pads.push({ x: (minX + maxX) / 2, z: (minZ + maxZ) / 2, w: maxX - minX + cell + 4,
@@ -128,9 +145,19 @@ export function randomCity(seed: string, chunkX = 0, chunkZ = 0): UrbanLayout {
       for (const piece of choice.cells) pieces.splice(pieces.indexOf(piece), 1);
     }
   }
-  const terrain = makeCityTerrain(hash, chunkX, chunkZ, pads);
+  const terrain = townBattle ? (() => {
+    const step = 20, columns = size.length / step + 1, rows = size.width / step + 1;
+    const heights = new Array<number>(columns * rows);
+    for (let iz = 0; iz < rows; iz++) for (let ix = 0; ix < columns; ix++) {
+      const x = ix * step - halfX, z = iz * step - halfZ;
+      const outside = Math.max(Math.abs(x), Math.abs(z)) - townHalf - 10;
+      const blend = Math.max(0, Math.min(1, outside / 170));
+      heights[iz * columns + ix] = 5 + (naturalCityHeight(hash, x, z) - 5) * blend;
+    }
+    return { step, columns, rows, heights };
+  })() : makeCityTerrain(hash, chunkX, chunkZ, pads);
   const ground = (x: number, z: number) => cityGround(terrain, x, z);
-  for (const side of [-1, 1]) {
+  if (!townBattle) for (const side of [-1, 1]) {
     const x = side * 220;
     for (let offset = -15; offset <= 15; offset += 6) {
       const z = spawnZ + offset;
@@ -140,20 +167,18 @@ export function randomCity(seed: string, chunkX = 0, chunkZ = 0): UrbanLayout {
     }
   }
   const spawn = { x: spawnX, y: ground(spawnX, spawnZ), z: spawnZ };
-  squads.push({ team: 'friendly', x: spawnX, z: spawnZ });
-  squads.push({ team: 'hostile', x: 232, z: mainZ + 3 });
+  for (const z of townBattle === 'encounter' ? townApproachLanes : [spawnZ]) {
+    squads.push({ team: 'friendly', x: spawnX, z });
+    squads.push({ team: 'hostile', x: -spawnX, z });
+  }
   const blocks: Block[] = [
     ...solids.filter(entry => !entry.visualOnly),
-    ...interiors.filter(p => !['rug', 'ceilingLamp'].includes(p.kind)).map((p): Block => {
-      const h = furnitureSizes[p.kind][2];
-      return { x: p.x, z: p.z, y: p.y + h / 2, base: p.y, width: p.w, depth: p.d, height: h, kind: 'structure',
-        furnitureCover: h >= .65, walkLevel: p.y - .015 };
-    }),
+    ...interiors.flatMap(prop => furnitureBlock(prop) ?? []),
   ];
   for (const side of [-1, 1]) {
     blocks.push(
-      { x: side * 250.5, z: 0, y: 60, width: 1, depth: 502, height: 130, kind: 'boundary' },
-      { x: 0, z: side * 250.5, y: 60, width: 500, depth: 1, height: 130, kind: 'boundary' },
+      { x: side * (halfX + .5), z: 0, y: 60, width: 1, depth: size.width + 2, height: 130, kind: 'boundary' },
+      { x: 0, z: side * (halfZ + .5), y: 60, width: size.length, depth: 1, height: 130, kind: 'boundary' },
     );
   }
   const checkpoints = (['A', 'B', 'C'] as const).map((name, index) => {
@@ -162,12 +187,15 @@ export function randomCity(seed: string, chunkX = 0, chunkZ = 0): UrbanLayout {
       < Math.hypot(best.x, best.z - z) ? candidate : best);
     return { ...site, name };
   });
-  const layout: UrbanLayout = { size, seed, terrain, worldOrigin: { x: chunkX * size.length, z: chunkZ * size.width },
-    theme: 'desert', architecture, interiors, packing: { available, occupied }, spawn, buildings, solids, blocks, windows, stairs, wrecks, roads, plazas, squads, checkpoints, sites };
-  const lamps = streetProps(layout, true);
-  const orientedRoads = roads.map(r => r.w >= r.d ? r : { ...r, w: r.d, d: r.w, angle: Math.PI / 2 });
+  const townRoads = townBattle ? roads.map(r => r.w >= r.d ? r : { ...r, w: r.d, d: r.w, angle: Math.PI / 2 }) : roads;
+  const layout: UrbanLayout = { size, seed, terrain, townBattle, worldOrigin: { x: chunkX * size.length, z: chunkZ * size.width },
+    theme: 'desert', architecture, interiors, packing: { available, occupied }, spawn, buildings, solids, blocks, windows, stairs, wrecks, roads: townRoads, plazas, squads, checkpoints: townBattle === 'encounter' ? [{ name: 'A', x: 0, y: ground(0, 0), z: 0, cells: [], floors: 1 }] : checkpoints, sites };
+  const localLayout = townBattle ? { ...layout, size: { ...size, length: townHalf * 2, width: townHalf * 2 },
+    roads: townRoads.filter(r => Math.abs(r.x) < townHalf && Math.abs(r.z) < townHalf) } : layout;
+  const lamps = streetProps(localLayout, true);
+  const orientedRoads = localLayout.roads.map(r => r.w >= r.d ? r : { ...r, w: r.d, d: r.w, angle: Math.PI / 2 });
   layout.streetProps = [...lamps, ...dressCityStreets({ ...layout, roads: orientedRoads }, layout, lamps,
-    frontageRandom, { start: -250, end: 250, point: checkpoints[1], plaza: plazas[0], spawns: squads, ground })];
+    frontageRandom, { start: -townHalf, end: townHalf, point: checkpoints[1], plaza: plazas[0], spawns: squads, ground })];
   for (const prop of layout.streetProps) if (prop.solid) {
     const bounds = streetFootprint(prop);
     blocks.push({ x: prop.x, z: prop.z, y: prop.y + prop.height / 2, width: bounds.w, depth: bounds.d,

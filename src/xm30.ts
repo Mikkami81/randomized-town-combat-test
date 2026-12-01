@@ -1,4 +1,3 @@
-import { defenseGunTarget } from './defense-fire-control';
 import { MathUtils, Vector3 } from 'three';
 import type { Arena } from './arena';
 import type { RangeCombat } from './combat';
@@ -7,6 +6,8 @@ import type { NavPoint } from './cqb-navigation';
 import { recoilDelay, recoilOnset, vehicleWeapons, weapons, xm913Drop, type VehicleWeapon } from './config';
 import type { Transport } from './transport';
 import { shortenRoute } from './route-shortcuts';
+import { roadPoint, cityRoadWidths } from './roads';
+import { roadLookupFor } from './road-index';
 
 const stepSize = 3;
 const buffer = 100;
@@ -24,18 +25,33 @@ export function vehicleGunOrigin(vehicle: Transport, index: number, out: Vector3
 export type VehicleDebugRoute = { id: number; position: NavPoint; route: NavPoint[]; targets: { from: NavPoint; to: NavPoint }[] };
 
 export class Xm30Crew {
+  private patrolPoint?: NavPoint;
   guardPoint?: CityCheckpoint;
-  moveOrder?: { point: NavPoint; report?: (accepted: boolean) => void; stationedAt?: number };
+  moveOrder?: { point: NavPoint; report?: (accepted: boolean, point?: NavPoint) => void;
+    updateDestination?: (point: NavPoint) => void; reportedDestination?: NavPoint; stationedAt?: number; destination?: NavPoint };
 
-  orderMove(point: NavPoint, report: (accepted: boolean) => void) {
-    if (this.vehicle.occupied || this.vehicle.destroyed
-      || this.arena.layout.roads.length > 0 && !this.roadAllows(point.x, point.z)) return false;
+  orderMove(point: NavPoint, report: (accepted: boolean, point?: NavPoint) => void, updateDestination?: (point: NavPoint) => void) {
+    if (this.vehicle.destroyed) return false;
     this.moveOrder?.report?.(false);
     this.routeJob = undefined;
-    this.moveOrder = { point, report };
+    this.moveOrder = { point, report: this.vehicle.occupied ? undefined : report, updateDestination,
+      reportedDestination: this.vehicle.occupied ? point : undefined };
+    if (this.vehicle.occupied) report(true, point);
     this.withdrawTo = undefined;
     this.goal = undefined;
     return true;
+  }
+
+  private reportDestination(destination?: NavPoint) {
+    const order = this.moveOrder;
+    if (!order) return;
+    if (order.report) {
+      order.report(Boolean(destination), destination);
+      order.report = undefined;
+    } else if (destination && (!order.reportedDestination || distance(destination, order.reportedDestination) > .8)) {
+      order.updateDestination?.(destination);
+    } else return;
+    order.reportedDestination = destination;
   }
   withdrawTo?: NavPoint;
   get lastEngagement() { return Math.max(...this.lastContact); }
@@ -70,9 +86,58 @@ export class Xm30Crew {
       ] : []) };
   }
 
-  private roadAllows(x: number, z: number) {
-    if (this.moveOrder && !this.arena.layout.roads.length) return true;
-    return this.arena.isRoadAt(x, z, 1.55, Boolean(this.arena.layout.push));
+  private escortUpdateAt = 0;
+  private escortGoal?: NavPoint;
+  infantryEscort = false;
+
+  private infantryRoads() {
+    this.escortRoads ??= this.arena.layout.roads.filter(road => Math.min(road.w, road.d) >= cityRoadWidths.side - .1);
+    return roadLookupFor(this.escortRoads);
+  }
+  private escortRoads?: Arena['layout']['roads'];
+
+  private escortInfantry(combat: RangeCombat) {
+    if (combat.time < this.escortUpdateAt) return this.escortGoal;
+    this.escortUpdateAt = combat.time + 1.25;
+    this.infantryRoads();
+    const squads = [...combat.squadFirst.squads.values()].filter(squad => squad.team === 'friendly' && squad.leader.health.hp > 0);
+    squads.sort((a, b) => distance(this.vehicle, a.leader) - distance(this.vehicle, b.leader));
+    for (const { leader, command } of squads) {
+      const objective = command?.point ?? combat.checkpoint?.point;
+      const yaw = objective && distance(leader, objective) > 4 ? heading(leader, objective) : leader.yaw;
+      const forwardX = -Math.sin(yaw), forwardZ = -Math.cos(yaw);
+      let best: NavPoint | undefined;
+      let rank = Infinity;
+      for (const road of this.escortRoads!) {
+        if (distance(road, leader) > road.w / 2 + 53) continue;
+        const c = Math.cos(road.angle ?? 0), s = Math.sin(road.angle ?? 0);
+        const center = (leader.x - 14 * forwardX - road.x) * c - (leader.z - 14 * forwardZ - road.z) * s;
+        for (const delta of [0, -10, 10, -22, 22]) {
+          const p = roadPoint(road, MathUtils.clamp(center + delta, -road.w / 2 + 1, road.w / 2 - 1));
+          const gap = distance(p, leader);
+          const along = (p.x - leader.x) * forwardX + (p.z - leader.z) * forwardZ;
+          if (gap > (along < 0 ? 30 : 50) || gap < 8) continue;
+          const score = Math.abs(along + 14) + gap * .4 + distance(p, this.vehicle) * .15;
+          if (score >= rank || !this.hullFits(p.x, p.z, (road.angle ?? 0) - Math.PI / 2)) continue;
+          best = { ...p, y: this.vehicle.ground(p.x, p.z) };
+          rank = score;
+        }
+      }
+      if (best) {
+        const previous = this.escortGoal;
+        const previousAlong = previous && (previous.x - leader.x) * forwardX + (previous.z - leader.z) * forwardZ;
+        if (!previous || distance(previous, best) > 7
+          || distance(previous, leader) > ((previousAlong ?? 0) < 0 ? 30 : 50)) this.escortGoal = best;
+        return this.escortGoal;
+      }
+    }
+    this.escortGoal = undefined;
+    return undefined;
+  }
+
+  private offRoadCost(x: number, z: number) {
+    if (this.arena.layout.roads?.length === 0 || this.arena.isRoadAt(x, z, .45, true)) return 0;
+    return this.arena.isRoadAt(x, z, .45) ? .3 : .7;
   }
 
   private hullFits(x: number, z: number, yaw: number) {
@@ -80,15 +145,14 @@ export class Xm30Crew {
     return this.arena.canPlaceVehicle(x, z, yaw, vehicle.kind, vehicle.collider.handle, true);
   }
 
-  private roadSegment(from: NavPoint, to: NavPoint, checkRoad: boolean) {
+  private driveSegment(from: NavPoint, to: NavPoint) {
     const yaw = heading(from, to);
     const samples = Math.max(1, Math.ceil(distance(from, to) / 2));
     let { x, z } = from;
     for (let step = 1; step <= samples; step++) {
       const nextX = MathUtils.lerp(from.x, to.x, step / samples);
       const nextZ = MathUtils.lerp(from.z, to.z, step / samples);
-      if (checkRoad && !this.roadAllows(nextX, nextZ)
-        || !this.vehicle.collider.clear(x, z, yaw, nextX - x, nextZ - z)) return false;
+      if (!this.vehicle.collider.clear(x, z, yaw, nextX - x, nextZ - z)) return false;
       x = nextX; z = nextZ;
     }
     return true;
@@ -155,6 +219,16 @@ export class Xm30Crew {
   private *route(combat: RangeCombat, goal: NavPoint, targets: ReturnType<Xm30Crew['supportTargets']>,
     contacts: readonly NavPoint[], withdrawing: boolean, ordered = false): Generator<void, NavPoint[]> {
     const vehicle = this.vehicle;
+    const infantryRoad = this.infantryEscort && !ordered && !withdrawing ? this.infantryRoads() : undefined;
+    const exact = ordered || Boolean(infantryRoad);
+    const onRouteRoad = (from: NavPoint, to: NavPoint) => {
+      if (!infantryRoad) return true;
+      const samples = Math.max(1, Math.ceil(distance(from, to) / 1.5));
+      for (let i = 1; i <= samples; i++) {
+        if (!infantryRoad(MathUtils.lerp(from.x, to.x, i / samples), MathUtils.lerp(from.z, to.z, i / samples))) return false;
+      }
+      return true;
+    };
     const gridKey = (x: number, z: number) => `${x}:${z}`;
     const lowCoverCost = (from: NavPoint, x: number, z: number) => {
       const mx = (from.x + x) * .5, mz = (from.z + z) * .5;
@@ -172,27 +246,29 @@ export class Xm30Crew {
     const open = new Map<string, Node>();
     const visited = new Set<string>();
     const parking = new Map<string, Node>();
+    let nearest = start;
     const danger = (safe: number) => Math.max(0, buffer - safe);
     const escort = Boolean(combat.pushRound && !this.guardPoint && !withdrawing);
-    const ringCost = (n: NavPoint) => Math.abs(distance(n, goal) - (ordered ? 0 : withdrawing ? 25 : escort ? 18 : 55));
+    const ringCost = (n: NavPoint) => Math.abs(distance(n, goal) - (exact ? 0 : withdrawing ? 25 : escort ? 18 : 55));
     const recentCost = (n: NavPoint) => this.previousStations.some(previous => distance(n, previous) < 22) ? 70 : 0;
     const rank = (n: Node) => withdrawing ? ringCost(n) * 3
       : ringCost(n) * (escort ? 3 : 1) + danger(n.safe) * (escort ? .65 : 2.25) + recentCost(n);
     const offer = (from: Node, x: number, z: number) => {
       const key = gridKey(x, z);
-      if (visited.has(key) || !this.roadAllows(x, z) || !admissible(x, z)) return;
+      if (visited.has(key) || !admissible(x, z)) return;
       if (withdrawing && distance({ x, z }, goal) < 22 && distance({ x, z }, goal) <= distance(from, goal)) return;
       const safe = this.separation(x, z, contacts);
       const yaw = heading(from, { x, z });
       const previousYaw = from.parent ? heading(from.parent, from) : vehicle.yaw;
       const turn = Math.abs(angle(yaw - previousYaw));
-      const cost = from.cost + Math.hypot(x - from.x, z - from.z) * (1 + danger(safe) / buffer)
+      const cost = from.cost + Math.hypot(x - from.x, z - from.z) * (1 + danger(safe) / buffer + this.offRoadCost(x, z))
         + lowCoverCost(from, x, z) + turn * 2;
       if ((open.get(key)?.cost ?? Infinity) <= cost) return;
       const to = { x, z, y: vehicle.ground(x, z) };
-      if (!this.hullFits(x, z, yaw) || !this.roadSegment(from, to, from !== start)) return;
+      if (infantryRoad && (!infantryRoad(x, z) || from !== start && !onRouteRoad(from, to))) return;
+      if (!this.hullFits(x, z, yaw) || !this.driveSegment(from, to)) return;
       open.set(key, { ...to, parent: from, cost,
-        priority: cost + ringCost({ x, z, y: 0 }) * .8 + danger(safe) * .5, safe });
+        priority: cost + ringCost({ x, z, y: 0 }) * (ordered ? 1.6 : .8) + danger(safe) * .5, safe });
     };
     const finish = function* (crew: Xm30Crew, node: Node) {
       const path: Node[] = [];
@@ -205,27 +281,28 @@ export class Xm30Crew {
         for (let i = 1; i <= samples; i++) {
           const start = { x: MathUtils.lerp(a.x, b.x, (i - 1) / samples), z: MathUtils.lerp(a.z, b.z, (i - 1) / samples), y: a.y };
           const x = MathUtils.lerp(a.x, b.x, i / samples), z = MathUtils.lerp(a.z, b.z, i / samples);
-          result += span / samples * (1 + danger(crew.separation(x, z, contacts)) / buffer) + lowCoverCost(start, x, z);
+          result += span / samples * (1 + danger(crew.separation(x, z, contacts)) / buffer + crew.offRoadCost(x, z)) + lowCoverCost(start, x, z);
         }
         return result;
       };
       // The first leg may enter the roadway from a spawn or a player handoff.
       if (path.length < 3) return path;
       const compact = yield* shortenRoute(path[0], path.slice(1), (from, to, replaced) => {
-        if (!crew.roadSegment(from, to, true)) return false;
+        if (!onRouteRoad(from, to) || !crew.driveSegment(from, to)) return false;
         const original = replaced.reduce((sum, point, i) => sum + costOfLeg(i ? replaced[i - 1] : from, point), 0);
         if (costOfLeg(from, to) > original + .1) return false;
         return true;
       }, 6);
       return [path[0], ...compact];
     };
+    if (infantryRoad && onRouteRoad(start, goal) && this.hullFits(goal.x, goal.z, heading(start, goal)) && this.driveSegment(start, goal)) return [goal];
     const startX = Math.round(vehicle.x / stepSize) * stepSize, startZ = Math.round(vehicle.z / stepSize) * stepSize;
     for (let x = -2; x <= 2; x++) for (let z = -2; z <= 2; z++) {
       if (z === -2) yield;
       const px = startX + x * stepSize, pz = startZ + z * stepSize;
       offer(start, px, pz);
     }
-    for (let count = 0; open.size && count < 1200; count++) {
+    for (let count = 0; open.size && count < (exact ? 2600 : 1200); count++) {
       yield;
       let node: Node | undefined;
       for (const candidate of open.values()) if (!node || candidate.priority < node.priority) node = candidate;
@@ -233,11 +310,14 @@ export class Xm30Crew {
       const key = gridKey(node.x, node.z);
       visited.add(key);
       open.delete(key);
-      if (ordered && distance(node, goal) <= 8) {
-        const yaw = heading(node, goal);
-        if (this.hullFits(goal.x, goal.z, yaw) && this.roadSegment(node, goal, true)) {
-          const path = yield* finish(this, node);
-          return [...path, goal];
+      if (exact) {
+        if (distance(node, goal) < distance(nearest, goal)) nearest = node;
+        if (distance(node, goal) <= 8) {
+          const yaw = heading(node, goal);
+          if (onRouteRoad(node, goal) && this.hullFits(goal.x, goal.z, yaw) && this.driveSegment(node, goal)) {
+            const path = yield* finish(this, node);
+            return [...path, goal];
+          }
         }
       }
       if (distance(node, start) >= 9) {
@@ -248,6 +328,21 @@ export class Xm30Crew {
         if (!parking.has(sector) || rank(node) < rank(parking.get(sector)!)) parking.set(sector, node);
       }
       for (const [x, z] of driveOffsets) offer(node, node.x + x * stepSize, node.z + z * stepSize);
+    }
+    if (infantryRoad) return yield* finish(this, nearest);
+    if (ordered) {
+      const path = yield* finish(this, nearest);
+      const span = distance(nearest, goal);
+      const yaw = heading(nearest, goal);
+      // Refine the last reachable grid point toward the click with the full hull.
+      for (let reach = Math.min(span, stepSize * 1.5); reach > .4; reach -= .45) {
+        yield;
+        const x = MathUtils.lerp(nearest.x, goal.x, reach / span);
+        const z = MathUtils.lerp(nearest.z, goal.z, reach / span);
+        const candidate = { x, y: vehicle.ground(x, z), z };
+        if (this.hullFits(x, z, yaw) && this.driveSegment(nearest, candidate)) return [...path, candidate];
+      }
+      return path.length ? path : [start];
     }
     let supportRank = -Infinity;
     let station: Node | undefined;
@@ -261,7 +356,7 @@ export class Xm30Crew {
         supportRank = merit;
       }
     }
-    if (!station || ordered) return [];
+    if (!station) return [];
     return yield* finish(this, station);
   }
 
@@ -274,8 +369,8 @@ export class Xm30Crew {
       if (!result.done) continue;
       this.path = result.value;
       if (this.moveOrder) {
-        this.moveOrder.report?.(Boolean(result.value.length));
-        this.moveOrder.report = undefined;
+        this.moveOrder.destination = result.value.at(-1);
+        this.reportDestination(this.moveOrder.destination);
         if (!result.value.length) this.moveOrder = undefined;
       }
       this.previewObstacleAt = 0;
@@ -317,11 +412,8 @@ export class Xm30Crew {
         break;
       }
       const bend = Math.abs(angle(heading(point, next) - legYaw));
-      if (bend > .12) {
-        const radius = Math.min(length, distance(point, next), 6) / Math.max(.3, 2 * Math.sin(bend / 2));
-        const cornerSpeed = Math.sqrt(3.2 * radius);
-        speed = Math.min(speed, Math.sqrt(cornerSpeed ** 2 + 2 * brake * Math.max(0, span - .9)));
-      }
+      const cornerSpeed = bend > .55 ? 0 : vehicle.maxSpeed * (1 - bend * 1.15);
+      if (bend > .11) speed = Math.min(speed, Math.sqrt(cornerSpeed ** 2 + 2 * brake * Math.max(0, span - .3)));
       if (span >= brakingHorizon) break;
       previous = point;
     }
@@ -349,8 +441,7 @@ export class Xm30Crew {
 
   stepDriver(combat: RangeCombat, dt: number) {
     const vehicle = this.vehicle;
-    if (vehicle.occupied) {
-      combat.evadeRocketVehicle(this.arena, vehicle, dt);
+    if (vehicle.manuallyDriven) {
       this.handoff = true;
       this.path = [];
       this.routeJob = undefined;
@@ -382,13 +473,42 @@ export class Xm30Crew {
       this.moveOrder = undefined;
     }
     const push = combat.pushRound;
-    const point = this.moveOrder?.point ?? this.withdrawTo ?? this.guardPoint
-      ?? (push ? (push.stageSecured ? push.nextPoint ?? push.point : push.point) : round?.securedPoint ?? round?.points[0]);
+    let point = this.moveOrder?.point ?? this.withdrawTo ?? this.guardPoint
+      ?? (this.infantryEscort ? this.escortInfantry(combat) : push ? (push.stageSecured ? push.nextPoint ?? push.point : push.point) : round?.securedPoint ?? round?.points[0]);
+    if (!point && this.infantryEscort) {
+      this.path = [];
+      this.routeJob = undefined;
+      vehicle.drive(false, false, 0, dt, 0);
+      return;
+    }
+    if (!point) {
+      if (!this.patrolPoint || distance(vehicle, this.patrolPoint) < 9) {
+        let rank = Infinity;
+        for (const road of this.arena.layout.roads) {
+          if (!road.main) continue;
+          for (const t of [-.36, -.2, 0, .2, .36]) {
+            const target = roadPoint(road, road.w * t);
+            const span = distance(vehicle, target);
+            const score = Math.abs(span - 65);
+            if (span < 22 || score >= rank
+              || !this.arena.canPlaceVehicle(target.x, target.z, heading(vehicle, target), vehicle.kind, vehicle.collider.handle)) continue;
+            rank = score;
+            this.patrolPoint = { ...target, y: vehicle.ground(target.x, target.z) };
+          }
+        }
+      }
+      point = this.patrolPoint;
+    }
     if (!point) return;
     const goal = point;
-    if (this.moveOrder && distance(vehicle, goal) < 1.5) {
-      this.moveOrder.report?.(true);
-      this.moveOrder.report = undefined;
+    if (this.infantryEscort && !this.moveOrder && !this.withdrawTo && distance(vehicle, goal) < 4) {
+      this.path = [];
+      this.routeJob = undefined;
+      vehicle.drive(false, false, 0, dt, 0);
+      return;
+    }
+    if (this.moveOrder && distance(vehicle, this.moveOrder.destination ?? goal) < 1.45) {
+      this.reportDestination(this.moveOrder.destination ?? goal);
       this.moveOrder.stationedAt = combat.time;
       this.path = [];
       this.routeJob = undefined;
@@ -421,7 +541,12 @@ export class Xm30Crew {
     }
     this.workRoute(combat.time);
     const hadRoute = this.path.length > 0;
-    while (this.path[0] && distance(vehicle, this.path[0]) < 1.45) this.path.shift();
+    while (this.path[0]) {
+      const [waypoint, following] = this.path;
+      const corner = following && Math.abs(angle(heading(waypoint, following) - heading(vehicle, waypoint))) > .55;
+      if (distance(vehicle, waypoint) >= (corner ? .42 : 1.45)) break;
+      this.path.shift();
+    }
     const next = this.path[0];
     if (!next) {
       this.drivingProgress = undefined;
@@ -438,13 +563,14 @@ export class Xm30Crew {
     const yawError = angle(yaw - vehicle.yaw);
     const rearward = Math.abs(yawError) > (vehicle.reversing ? 1.85 : 2.25);
     const engaged = combat.time - this.lastEngagement < 5;
-    if (rearward && !engaged) {
-      this.drivingProgress = undefined;
-      vehicle.drive(false, false, Math.abs(vehicle.speed) > .05 ? 0 : Math.sign(yawError), dt, 0);
-      return;
-    }
     const reverse = rearward && engaged;
     const turn = angle(yaw + (reverse ? Math.PI : 0) - vehicle.yaw);
+    this.pivoting = Math.abs(turn) > (this.pivoting ? .025 : .55) || (reverse ? vehicle.speed > 0 : vehicle.speed < 0);
+    if (this.pivoting) {
+      this.drivingProgress = undefined;
+      vehicle.driveAligned(turn, reverse, dt, 0);
+      return;
+    }
     if (!this.drivingProgress || distance(vehicle, this.drivingProgress) > .8) {
       this.drivingProgress = { x: vehicle.x, y: next.y, z: vehicle.z, since: combat.time };
     }
@@ -452,21 +578,19 @@ export class Xm30Crew {
       && !vehicle.collider.clear(vehicle.x, vehicle.z, vehicle.yaw, (next.x - vehicle.x) * .5, (next.z - vehicle.z) * .5)) {
       this.blockedNodes.set(`${next.x}:${next.z}`, combat.time + 18);
       this.path = [];
+      if (this.moveOrder) this.moveOrder.destination = undefined;
       this.planAt = combat.time + .45;
       this.drivingProgress = undefined;
       vehicle.drive(false, false, 0, dt, 0);
       return;
     }
-    const aligned = Math.abs(turn) < .58;
     const speed = Math.min(preview.speed, this.previewObstacles(preview.obstacleAim, combat.time));
     const cap = !rushing && combat.health.hp > 0 && (distance(next, position) < gapToPlayer || distance(preview.aim, position) < gapToPlayer)
       ? Math.min(speed, Math.max(0, (gapToPlayer - 4) * .85)) : speed;
-    vehicle.drive(aligned && !reverse && cap > .15, aligned && reverse && cap > .15,
-      MathUtils.clamp(turn * 2.4 * (vehicle.reversing ? -1 : 1), -1, 1), dt, aligned && cap > .15 ? cap : 0);
+    vehicle.driveAligned(turn, reverse, dt, cap, true);
   }
 
-  defenseFireControl?: import('./defense-fire-control').DefenseFireControl;
-  extraCannonContacts?: (origin: Vector3, range: number) => Iterable<{ id: number; x: number; y: number; z: number }>;
+  private pivoting = false;
 
   private chooseTarget(combat: RangeCombat, index: number, excluded?: number) {
     const origin = vehicleGunOrigin(this.vehicle, index, this.muzzle);
@@ -478,45 +602,25 @@ export class Xm30Crew {
       this.look.subVectors(point, origin);
       const span = this.look.length();
       if (span < .1 || span > 520) continue;
-      const load = this.defenseFireControl?.load(this.vehicle.crew[index], defenseGunTarget(bot.botId), point) ?? 0;
-      const rank = load * 1200 + span + ((span >= buffer) === (index === 0) ? 0 : 550);
+      const rank = span + ((span >= buffer) === (index === 0) ? 0 : 550);
       if (rank >= best || this.arena.shotDistance(origin, this.look.divideScalar(span), span, this.vehicle.collider.handle) !== null) continue;
       best = rank;
       selected = { id: bot.botId, point: point.clone(), span };
-    }
-    if (this.extraCannonContacts) for (const contact of this.extraCannonContacts(origin, 520)) {
-      if (contact.id === excluded) continue;
-      const point = this.aim.set(contact.x, contact.y, contact.z);
-      this.look.subVectors(point, origin);
-      const span = this.look.length();
-      if (span < .1 || span > 520) continue;
-      const load = this.defenseFireControl?.load(this.vehicle.crew[index], defenseGunTarget(contact.id), point) ?? 0;
-      const rank = load * 1200 + span + ((span >= buffer) === (index === 0) ? 0 : 550);
-      if (rank >= best || this.arena.shotDistance(origin, this.look.divideScalar(span), span, this.vehicle.collider.handle) !== null) continue;
-      best = rank;
-      selected = { id: contact.id, point: point.clone(), span };
     }
     return selected;
   }
 
   stepGuns(combat: RangeCombat, dt: number, held: boolean, report: (point: Vector3, id: VehicleWeapon) => void) {
-    const manual = this.vehicle.occupied && !this.vehicle.gunnerLocked;
-    const scoped = manual && this.vehicle.gunnery;
-    const automatic = !this.vehicle.manualOnly && this.arena.map !== 'cqb' || Boolean(this.moveOrder && this.vehicle.kind === 'xm30');
+    const manualSeat = this.vehicle.manuallyDriven && !this.vehicle.gunnerLocked;
+    const scoped = manualSeat && this.vehicle.gunnery;
+    const automatic = this.vehicle.kind === 'xm30';
     const now = combat.time;
     const scan = now >= this.observeAt;
     if (scan) this.observeAt = now + .16;
     let assigned: ReturnType<Xm30Crew['chooseTarget']>[] | undefined;
-    if (scan && automatic && !manual && this.defenseFireControl) {
-      const fire = this.defenseFireControl;
-      const [cannon, gun] = this.vehicle.crew;
-      fire.release(cannon); fire.release(gun);
-      const primary = this.chooseTarget(combat, 0);
-      if (primary) fire.reserve(cannon, defenseGunTarget(primary.id), primary.point, now + .25);
-      const secondary = this.chooseTarget(combat, 1, primary?.id) ?? this.chooseTarget(combat, 1);
-      if (secondary) fire.reserve(gun, defenseGunTarget(secondary.id), secondary.point, now + .25);
-      assigned = [primary, secondary];
-    } else if (scan && automatic && !manual) {
+    if (scan && automatic && manualSeat) {
+      assigned = [0, 1].map(index => index === this.vehicle.selectedGun ? undefined : this.chooseTarget(combat, index));
+    } else if (scan && automatic) {
       const primary = this.chooseTarget(combat, 0), secondary = this.chooseTarget(combat, 1);
       if (primary && primary.id === secondary?.id) {
         assigned = primary.span < buffer ? [this.chooseTarget(combat, 0, secondary.id), secondary]
@@ -525,6 +629,7 @@ export class Xm30Crew {
     }
     this.vehicle.turretMotion = 0;
     this.vehicle.crew.forEach((gun, index) => {
+      const manual = manualSeat && index === this.vehicle.selectedGun;
       const id = gunIds[index], spec = vehicleWeapons[id];
       gun.yaw += angle(this.vehicle.yaw - gun.hullYaw);
       gun.hullYaw = this.vehicle.yaw;
@@ -573,9 +678,9 @@ export class Xm30Crew {
       gun.yaw += yawStep;
       gun.pitch += pitchStep;
       this.vehicle.turretMotion = Math.max(this.vehicle.turretMotion, Math.max(Math.abs(yawStep), Math.abs(pitchStep) * .5) / (dt * rotationRate));
-      if (!(target || scoped && held && index === this.vehicle.selectedGun)
+      if (!(target || manual && held)
         || (!manual && now < gun.readyAt) || now < gun.nextShot || gun.reloadAt
-        || Math.abs(angle(yaw - gun.yaw)) > .025 || Math.abs(wantedPitch - gun.pitch) > .035) return;
+        || (!manual || scoped) && (Math.abs(angle(yaw - gun.yaw)) > .025 || Math.abs(wantedPitch - gun.pitch) > .035)) return;
       const shotYaw = gun.yaw + gun.recoilYaw, shotPitch = gun.pitch + gun.recoil;
       this.look.set(-Math.sin(shotYaw) * Math.cos(shotPitch), Math.sin(shotPitch), -Math.cos(shotYaw) * Math.cos(shotPitch));
       if (!manual && target) {

@@ -4,6 +4,8 @@ import { insideCheckpoint } from './checkpoint';
 import type { CitySite } from './cqb';
 import type { NavPoint } from './cqb-navigation';
 import { Vector3 } from 'three';
+import { exposedCoverThreat } from './cover-safety';
+import { tacticalCoverHeight } from './cover';
 
 export const buildingPostRank = (kind: Block['holdCover']) =>
   kind === 'roof' ? 0 : kind === 'window' ? 1 : kind === 'door' ? 2 : 3;
@@ -12,7 +14,8 @@ export const buildingWatchTime = 30;
 export type BuildingPost = { point: NavPoint; block: Block; rank: number; distance: number; seesEnemy: boolean };
 
 export function buildingDefensePosts(arena: Arena, position: NavPoint, building: CitySite,
-  threat: NavPoint | undefined, previous: NavPoint | undefined, occupied: (point: NavPoint) => boolean) {
+  threat: NavPoint | undefined, previous: NavPoint | undefined, occupied: (point: NavPoint) => boolean,
+  threats: readonly NavPoint[] = threat ? [threat] : []) {
   const sites: BuildingPost[] = [];
   const span = (a: NavPoint, b: NavPoint) => Math.hypot(a.x - b.x, a.y - b.y, a.z - b.z);
   const ray = new Vector3();
@@ -30,6 +33,8 @@ export function buildingDefensePosts(arena: Arena, position: NavPoint, building:
         const distance = span(position, point);
         if (!insideCheckpoint(building, point) || Math.abs(y - base) > .27 || distance > 28
           || previous && span(previous, point) < 1.5 || occupied(point) || !arena.canOccupy(x, y + .06, z)) continue;
+        const height = block.y + block.height / 2 - y;
+        if (exposedCoverThreat(arena, point, tacticalCoverHeight(height), threats)) continue;
         const eye = { x, y: y + 1.4, z };
         let seesEnemy = false;
         if (threat) {

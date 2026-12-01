@@ -5,6 +5,7 @@ import type { NavPoint } from './cqb-navigation';
 import type { CitySite } from './cqb';
 import { Vector3 } from 'three';
 import { passedDoorway } from './building-navigation';
+import { insideCheckpoint } from './checkpoint';
 
 export type SquadCommand = {
   kind: 'move' | 'deploy' | 'hold' | 'attack' | 'watch' | 'withdraw' | 'regroup';
@@ -20,7 +21,7 @@ export type SquadStatus = {
   targetIds: number[]; route: NavPoint[]; deploying?: number;
 };
 type Contact = { actor: Enemy; seenAt: number; point: Vector3; relayedAt?: number };
-type Phase = 'march' | 'deploy' | 'hold';
+type Phase = 'march' | 'clear' | 'deploy' | 'hold';
 export type SquadState = {
   readonly id: number;
   readonly team: Team;
@@ -28,9 +29,12 @@ export type SquadState = {
   leader: Enemy;
   command?: SquadCommand;
   override?: SquadCommand;
-  playerOrder?: { issuedAt: number; report?: (accepted: boolean) => void; memberGoals?: readonly NavPoint[]; failed?: Map<Enemy, number> };
+  playerOrder?: { issuedAt: number; report?: (accepted: boolean, resolved?: NavPoint) => void; memberGoals?: readonly NavPoint[]; failed?: Map<Enemy, number>; resolved?: Map<Enemy, NavPoint> };
   automaticKey?: unknown;
   phase: Phase;
+  clearance?: { site: CitySite; zones: NavPoint[]; emptySince?: number; resume?: Phase };
+  clearedBuilding?: CitySite;
+  nextBuildingCheck?: number;
   anchor?: NavPoint;
   trail: { point: NavPoint; distance: number }[];
   departurePending: boolean;
@@ -69,6 +73,8 @@ export type SquadState = {
 };
 
 export function memberOrderGoal(squad: SquadState, actor: Enemy) {
+  const resolved = squad.playerOrder?.resolved?.get(actor);
+  if (resolved) return resolved;
   const destinations = squad.playerOrder?.memberGoals;
   if (!destinations?.length) return;
   const index = squad.orderedById.get(actor) ?? 0;
@@ -77,14 +83,16 @@ export function memberOrderGoal(squad: SquadState, actor: Enemy) {
 
 export function memberOrderArrived(squad: SquadState, actor: Enemy) {
   const goal = memberOrderGoal(squad, actor);
-  return Boolean(goal && squadDistance(actor, goal) <= 1 && (!squad.command?.contains || squad.command.contains(actor)));
+  return Boolean(goal && squadDistance(actor, goal) <= 1 && (!squad.command?.contains || squad.command.contains(actor) || squad.playerOrder?.resolved?.has(actor)));
 }
 
 export const squadDistance = (a: NavPoint, b: NavPoint) => Math.hypot(a.x - b.x, a.y - b.y, a.z - b.z);
+export const squadDeploymentReach = 46;
 const key = (team: Team, id: number) => team + ':' + id;
 const cellSize = 20;
 const cell = (x: number, z: number) => x + ':' + z;
 
+// Squad commands and shared routes persist across ticks; individual routes are reserved for local needs.
 export class SquadFirst {
   selectedPlayerSquad?: number;
   readonly squads = new Map<string, SquadState>();
@@ -178,9 +186,9 @@ export class SquadFirst {
     return this.playerCommand(id, { kind: 'move', point }, now, report);
   }
 
-  playerCommand(id: number, command: SquadCommand, now: number, report?: (accepted: boolean) => void, memberGoals?: readonly NavPoint[]) {
+  playerCommand(id: number, command: SquadCommand, now: number, report?: (accepted: boolean, resolved?: NavPoint) => void, memberGoals?: readonly NavPoint[]) {
     if (!this.order('friendly', id, command)) return false;
-    this.squads.get(key('friendly', id))!.playerOrder = { issuedAt: now, report, memberGoals, failed: memberGoals ? new Map() : undefined };
+    this.squads.get(key('friendly', id))!.playerOrder = { issuedAt: now, report, memberGoals, failed: memberGoals ? new Map() : undefined, resolved: memberGoals ? new Map() : undefined };
     return true;
   }
 
@@ -209,6 +217,8 @@ export class SquadFirst {
     squad.revision++;
     squad.changed = true;
     squad.phase = 'march';
+    squad.clearance = squad.clearedBuilding = undefined;
+    squad.nextBuildingCheck = 0;
     squad.path = [];
     squad.anchor = undefined;
     squad.idleShelter = undefined;
@@ -348,7 +358,7 @@ export class SquadFirst {
     if (squad.deployment && (squad.deployed.has(squad.deployment) || squad.deployment.cqb.seekingEmergencyCover
       || !squad.members.includes(squad.deployment))) squad.deployment = undefined;
     const staysWithDeployment = (actor: Enemy) => squad.phase !== 'march' || (squad.advanceUnderContact
-      ? actor === squad.leader ? forwardCover : squadDistance(actor, squad.leader) <= 32
+      ? actor === squad.leader ? forwardCover : squadDistance(actor, squad.leader) <= squadDeploymentReach
       : contact || actor !== squad.leader);
     if (squad.deployment && !staysWithDeployment(squad.deployment)) squad.deployment = undefined;
     squad.deployment ??= squad.members.find(actor => staysWithDeployment(actor)
@@ -357,12 +367,95 @@ export class SquadFirst {
       && !actor.cqb.seekingEmergencyCover && !actor.recovering && actor.cqb.threatUntil <= now);
   }
 
+  private buildingSearchZones(squad: SquadState, site: CitySite, opponents: readonly NavPoint[]) {
+    const radius = Math.max(...site.cells.map(cell => Math.max(
+      Math.abs(cell.x - site.x) + cell.w / 2, Math.abs(cell.z - site.z) + cell.d / 2)));
+    const occupants = [...this.nearby(site, radius).filter(actor => actor.health.hp > 0
+      && actor.cqb.team !== squad.team && !actor.cqb.retreatExited), ...opponents];
+    const zones = new Map<string, NavPoint>();
+    for (const actor of occupants) {
+      if (!insideCheckpoint(site, actor) || actor.y >= site.y + site.floors * 3 - .2) continue;
+      const room = site.cells.find(cell => Math.abs(actor.x - cell.x) <= cell.w / 2 && Math.abs(actor.z - cell.z) <= cell.d / 2)!;
+      const floor = Math.max(0, Math.min(site.floors - 1, Math.round((actor.y - site.y) / 3)));
+      const x = room.x + Math.sign(actor.x - room.x) * Math.min(1.4, room.w / 4);
+      const z = room.z + Math.sign(actor.z - room.z) * Math.min(1.4, room.d / 4);
+      zones.set(`${x}:${floor}:${z}`, { x, y: site.y + floor * 3, z });
+    }
+    return [...zones.values()];
+  }
+
+  private checkBuilding(squad: SquadState, command: SquadCommand, now: number,
+    cover: (point: NavPoint) => readonly Block[], buildingAt: (point: NavPoint) => CitySite | undefined,
+    opponents: readonly NavPoint[]) {
+    if (now < (squad.nextBuildingCheck ?? 0)) return squad.phase === 'clear';
+    if (command.kind === 'withdraw') return false;
+    squad.nextBuildingCheck = now + .45;
+    let search = squad.clearance;
+    if (!search) {
+      const assigned = squad.clearedBuilding ?? (['deploy', 'attack', 'hold'].includes(command.kind)
+        ? buildingAt(command.point) ?? (command.contains?.(squad.leader) ? buildingAt(squad.leader) : undefined)
+        : undefined);
+      const checked = new Set<string>();
+      const inspect = (site: CitySite | undefined, resume?: Phase) => {
+        if (!site || !squad.members.some(member => insideCheckpoint(site, member))) return;
+        const id = `${site.x}:${site.y}:${site.z}`;
+        if (checked.has(id)) return;
+        checked.add(id);
+        const zones = this.buildingSearchZones(squad, site, opponents);
+        if (zones.length) return { site, zones, resume };
+      };
+      search = inspect(assigned);
+      if (!search && !squad.playerOrder) for (const member of squad.members) {
+        search = inspect(buildingAt(member), squad.phase);
+        if (search) break;
+      }
+      if (!search) return false;
+      squad.clearance = search;
+    } else {
+      search.zones = this.buildingSearchZones(squad, search.site, opponents);
+    }
+    if (search.zones.length) {
+      search.emptySince = undefined;
+      if (squad.phase !== 'clear') {
+        squad.phase = 'clear';
+        squad.deployment = undefined;
+        squad.deployed.clear();
+        squad.contactDeployment = squad.idleShelter = undefined;
+        squad.playerOrder?.report?.(true);
+        if (squad.playerOrder) squad.playerOrder.report = undefined;
+      }
+      return true;
+    }
+    if (squad.phase !== 'clear') return false;
+    search.emptySince ??= now;
+    if (now - search.emptySince < 1.25) return true;
+    squad.clearance = undefined;
+    if (search.resume) {
+      squad.phase = search.resume === 'hold' ? 'deploy' : search.resume;
+      if (squad.phase === 'march') {
+        squad.path = squad.trail = [];
+        squad.cursor = 0;
+        squad.routeGoal = undefined;
+        squad.nextRoute = now;
+      }
+      return false;
+    }
+    squad.phase = 'deploy';
+    squad.clearedBuilding = search.site;
+    squad.anchor = search.site;
+    squad.cover = cover(search.site);
+    squad.coverCost.clear();
+    return false;
+  }
+
   advance(squad: SquadState, now: number, route: (leader: Enemy, point: NavPoint, avoid?: NavPoint) => NavPoint[] | undefined,
     cover: (point: NavPoint) => readonly Block[], accessible?: (point: NavPoint) => NavPoint | undefined,
     departure?: (leader: Enemy, point: NavPoint) => NavPoint | undefined,
-    clearDoorway?: (from: NavPoint, to: NavPoint) => boolean) {
+    clearDoorway?: (from: NavPoint, to: NavPoint) => boolean,
+    buildingAt?: (point: NavPoint) => CitySite | undefined, opponents: readonly NavPoint[] = []) {
     const command = squad.command;
     if (!command) return;
+    if (buildingAt && this.checkBuilding(squad, command, now, cover, buildingAt, opponents)) return;
     if (squad.playerOrder?.memberGoals && squad.phase === 'march') {
       const order = squad.playerOrder;
       if (!squad.members.every(actor => memberOrderArrived(squad, actor))) {
@@ -371,18 +464,22 @@ export class SquadFirst {
           || elapsed >= 90 && squad.members.every(actor => !actor.moving && !actor.cqb.path.length)) this.order(squad.team, squad.id);
         return;
       }
-      squad.playerOrder.report?.(true);
-      squad.playerOrder.report = undefined;
+      const fallback = squad.members.filter(actor => command.contains && !command.contains(actor))
+        .map(actor => order.resolved?.get(actor)).find(point => point !== undefined);
+      if (fallback) squad.command = squad.override = { kind: 'move', point: fallback };
+      order.report?.(true, fallback ?? command.point);
+      order.report = undefined;
       squad.phase = 'deploy';
-      squad.anchor = command.point;
-      squad.cover = cover(command.point);
+      squad.anchor = squad.command!.point;
+      squad.cover = cover(squad.anchor);
       squad.deployment = undefined;
       return;
     }
     const contactInRange = (point: NavPoint) => !squad.checkpointMission || squad.phase !== 'march'
       || squad.members.some(member => squadDistance(member, point) <= 100);
     const orderedRush = Boolean(squad.playerOrder && squad.phase === 'march');
-    const indoor = squad.playerOrder && command.kind === 'deploy' ? command.contains : undefined;
+    const indoor = squad.clearedBuilding ? (actor: NavPoint) => insideCheckpoint(squad.clearedBuilding!, actor)
+      : squad.playerOrder && command.kind === 'deploy' ? command.contains : undefined;
     const contact = !orderedRush && command.kind !== 'withdraw' && Boolean(squad.human && now - squad.human.at <= 4
       && contactInRange(squad.human.point) || squad.contacts.some(entry => now - entry.seenAt <= 4
       && entry.actor.health.hp > 0 && !entry.actor.cqb.retreatExited && contactInRange(entry.point)));
@@ -417,7 +514,7 @@ export class SquadFirst {
       squad.deployment ??= squad.members.find(actor => !squad.deployed.has(actor)
         && (!indoor || indoor(actor))
         && !actor.cqb.seekingEmergencyCover && !actor.recovering && actor.cqb.threatUntil <= now
-        && squadDistance(actor, squad.anchor ?? squad.leader) <= 32);
+        && squadDistance(actor, squad.anchor ?? squad.leader) <= squadDeploymentReach);
       if (squad.members.every(actor => (!indoor || indoor(actor)) && squad.deployed.has(actor)
         && !(actor.cqb.state === 'cover' && actor.cqb.path.length))) squad.phase = 'hold';
       return;
@@ -430,9 +527,10 @@ export class SquadFirst {
       ? passedDoorway(leader, path[index], path[index + 1], clearDoorway)
       : squadDistance(leader, path[index]) < .8;
     const doorway = path[squad.cursor]?.doorway && passed(squad.cursor);
+    const stair = path[squad.cursor]?.stair || path[squad.cursor - 1]?.stair;
     if (!last || traveled >= .55 || doorway && traveled > .02) {
       squad.leaderMovedAt = now;
-      squad.trail.push({ point: { x: leader.x, y: leader.y, z: leader.z, doorway: doorway || undefined },
+      squad.trail.push({ point: { x: leader.x, y: leader.y, z: leader.z, doorway: doorway || undefined, stair: stair || undefined },
         distance: (last?.distance ?? 0) + traveled });
       if (squad.trail.length > Math.max(100, squad.members.length * 28)) squad.trail.shift();
     }
